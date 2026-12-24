@@ -7,6 +7,8 @@ Modified by Joyce_An 2026
 
 MegaMoE 在 Ascend950 上融合专家路由、两次分组矩阵乘、SwiGLU 和结果归并。各路径共用 `deep_ep_experimental.megamoe` 包和 `SymmBuffer`，由 `mma_type` 选择计算类型。构建和多机批量测试脚本位于 [scripts/](scripts/)。
 
+单机 8 卡采集 W8A8 训练前反向时间线，见 [EP8 打点指南](scripts/README-w8a8-ep8-trace.md)。包含清华源安装、HCCL 自检、编译、导出 JSON 和 SHMEM 排障。
+
 | 路径 | `mma_type` | 公开接口 | 共享专家 |
 | --- | --- | --- | --- |
 | W4A8 推理 | `"fp8xfp4"` | `fp8_fp4_mega_moe` | 每卡 0～8 个 |
