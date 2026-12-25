@@ -57,7 +57,7 @@ def decode(path, rank):
             p.FIXED_NAMES.index("AIV_BW_SHARED_ADD") + 1,
             len(p.FIXED_NAMES),
         )
-        or header[6] not in (32, len(p.DYNAMIC_NAMES))
+        or header[6] not in p.DYNAMIC_SCHEMAS
         or header[7] != p.METADATA_WORDS
     ):
         raise ValueError(f"{path}: inconsistent training Timer event schema")
@@ -65,11 +65,12 @@ def decode(path, rank):
     if len(raw) != layout["elements"]:
         raise ValueError(f"{path}: training Timer size differs from header")
     phase = "forward" if header[4] == 0 else "backward"
+    dynamic_names = p.DYNAMIC_SCHEMAS[header[6]]
     events = []
     for core in range(layout["cores"]):
         group, engine, sub = core_info(core)
         slots = [(name, i, None, None) for i, name in enumerate(p.FIXED_NAMES[:fixed_count])]
-        for family, name in enumerate(p.DYNAMIC_NAMES[:header[6]]):
+        for family, name in enumerate(dynamic_names):
             count = raw[layout["counts"] + core * layout["count_stride"] + family]
             if not 0 <= count <= layout["capacity"]:
                 raise ValueError(f"rank={rank} core={core} {name}: Timer overflow ({count})")
@@ -115,7 +116,20 @@ def decode(path, rank):
                     )
                 if name in ("AIC_SYNC_WAIT", "AIV_SYNC_WAIT"):
                     task = {}
-            if header[6] > 32 and name.endswith("WAIT"):
+            if phase == "forward" and "AIV_FORWARD_STAGE" in dynamic_names and name in (
+                "AIV_FORWARD_STAGE", "AIV_SWIGLU_WAIT", "AIV_COMBINE_WAIT"
+            ):
+                stage = p.AIV_FORWARD_STAGES.get(task.get("task_flags"))
+                if stage:
+                    name = stage
+                    if name not in ("AIV_GMM1_WAIT", "AIV_GMM2_WAIT", "AIV_SWIGLU_MTE2"):
+                        # Standalone intervals have no expert or matrix coordinates.
+                        task = {}
+                elif name == "AIV_FORWARD_STAGE":
+                    raise ValueError(f"rank={rank} core={core}: unknown AIV forward stage")
+            if name.endswith("WAIT") and (
+                "AIV_PIPELINE_WAIT" in dynamic_names or name in ("AIV_GMM1_WAIT", "AIV_GMM2_WAIT", "AIV_SCRATCH_WAIT")
+            ):
                 task["wait_tile_detail"] = True
                 if name in ("AIC_GMM1_WAIT", "AIC_GMM2_WAIT"):
                     task["producer_plane"] = "dispatch_rows" if name == "AIC_GMM1_WAIT" else "activation_rows"
@@ -216,7 +230,7 @@ def chrome_events(events, origin, *, include_wait=True):
                 continue
             task = event["task"]
             label = name
-            if task:
+            if "row_start" in task:
                 if "expert_id" in task:
                     label += f" e{task['expert_id']}"
                 label += f" m{task['row_start']} n{task['n_start']}"

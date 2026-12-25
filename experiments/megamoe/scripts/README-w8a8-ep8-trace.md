@@ -113,11 +113,32 @@ ls -lh "$OUT"/traces/all_rank_{forward,backward}_trace.json
 | --- | --- |
 | `traces/all_rank_forward_trace.json` | 8 卡前向，按 Wave 查看调度 |
 | `traces/all_rank_backward_trace.json` | 8 卡反向，查看计算与等待 |
+| `traces/rank_0_forward_detail_trace.json` | 单卡前向，按 V 核查看等待、搬入和计算 |
 | `traces/rank_0_backward_detail_trace.json` | 单卡逐任务明细，其他 rank 替换数字 |
 | `timer/rank_*_time.bin` | 8 卡前反向共 16 份原始数据，建议保留 |
 | `report.json`、`run.log` | 运行配置、校验结果和训练脚本日志 |
 
 脚本检查 8 卡的 `timer_exact`、`entry_exact` 及两份合并时间线的 rank 覆盖。默认 `--skip precision` 跳过独立小算子精度对照。打点采用 1 轮预热、1 轮 profiler 采样，另采一对前反向。正式评估性能应使用关闭 Timer 的构建及多轮采样。
+
+### 看懂前向 V 核的空白
+
+首次使用新增点位时，按第 4 步用 `--build` 重编译并重新采集。普通 Timer 已包含这些点位，保持 `DEEPEP_MEGAMOE_TIMER_DETAIL=OFF` 即可。新版解析器能读取旧的 bin，但旧数据无法补出当时未采集的区间。
+
+在 `all_rank_forward_trace.json` 中对齐同一 rank 的 `group_0_AIC_0`、`group_0_AIV_0` 和 `group_0_AIV_1`。先找 `AIV_GMM1_WAIT`，再向右看 `AIV_SWIGLU_MTE2` 和 `AIV_SWIGLU`。点击方块可查看 wave、专家和行列坐标。一个完整的 256 行 GMM1 tile 对应一次就绪检查和两组 128 行的搬入与激活。
+
+| 事件 | 覆盖的代码 |
+| --- | --- |
+| `AIV_INPUT_QUANT`、`AIV_RESET` | 本卡输入量化与组包、工作区重置及准备 |
+| `AIV_INPUT_SYNC_WAIT`、`AIV_FINAL_SYNC_WAIT` | 输入准备完成后的核间同步、进入最终跨卡同步前的 V 核流水排空和核间同步 |
+| `AIV_SHARED_GATE_UP_WAIT`、`AIV_COUNT_READY_WAIT` | 等所有共享 Gate/Up 结果、等路由计数就绪 |
+| `AIV_GMM1_WAIT` | 等路由 Gate/Up tile 就绪，穿插执行的 Shared SwiGLU 单独计时 |
+| `AIV_SWIGLU_MTE2` | 从等待 UB 可复用到 Gate/Up 搬入完成，包含相关同步 |
+| `AIV_GMM2_WAIT` | Combine 发送前的阻塞式就绪检查，包含 AIV0 参与尾波发送的路径。非阻塞探测失败直接返回时不计入 |
+| `AIV_SCRATCH_WAIT`、`AIV_COMBINE_DRAIN`、`AIV_EXPORT_COUNTS` | 等临时缓冲区复用、收尾异步通信、导出专家计数。前两项取决于调度和传输路径 |
+
+脚本打印 rank 0 的主要点位数。本配置下，每卡路由 `AIV_SWIGLU_MTE2` 和 `AIV_SWIGLU` 预计各有 1792 个。共享激活的搬入仍包含在 `AIV_SHARED_SWIGLU` 中。
+
+`WAIT` 记录执行等待函数的时间，含就绪检查和打点开销。条件已满足时也可能出现极短区间。异步流水可能同时工作，不能据此推算硬件空闲率。剩余空白可能包含调度、非阻塞探测和未单独计时的指令。
 
 ## 6. 重跑和离线解析
 

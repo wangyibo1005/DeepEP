@@ -621,6 +621,11 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueTileGeneric(const Config& config,
         uint32_t subM = mLen - subOffset < subTileM ? mLen - subOffset : subTileM;
         uint32_t subMLoc = mLoc + subOffset;
         uint64_t metaInfoRow = expertBeforeCnt + subMLoc;
+#ifdef DEEPEP_MEGAMOE_TIMER
+        MegaMoeAivStageScope load(gmmAddrInfo.trainingTimer, MegaMoeTrainTimer::AivStage::AIV_SWIGLU_MTE2,
+                                  expertIdx, gmmAddrInfo.trainingRowInExpert + subMLoc, subM, nLoc,
+                                  Get<N_VALUE>(actualShape), subTileM);
+#endif
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
         if (subOffset != 0) {
             AscendC::DataCopy(topkWeightTensor, metaInfoGm[metaInfoRow * INT32_PER_256B], subM * INT32_PER_256B);
@@ -643,6 +648,7 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueTileGeneric(const Config& config,
         // same completion fence for Gate/Up and the canonical row metadata.
         if (needsScalarInput) SyncFuncStatic<HardEvent::MTE2_S, SYNC_EVENT_ID5>();
 #ifdef DEEPEP_MEGAMOE_TIMER
+        load.End();
         MegaMoeTrainTimerPassiveScope activation(gmmAddrInfo.trainingTimer, MegaMoeTrainTimer::AIV_SWIGLU, expertIdx,
                                                  gmmAddrInfo.trainingRowInExpert + subMLoc, subM, nLoc, subTileM);
 #endif
@@ -831,7 +837,8 @@ __aicore__ inline void Gmm1Aiv0PrologueA8W4(BlockPrologue& blockPrologue, Schedu
     }
 }
 
-__aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32_t expertIdx, uint32_t loopIdx)
+__aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32_t expertIdx, uint32_t loopIdx,
+                                          uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
 {
     __gm__ int32_t* statusAddr = gmmAddrInfo.gmm1TileStatus + static_cast<uint64_t>(loopIdx) * INT_CACHELINE;
     int32_t roundTag = static_cast<int32_t>(expertIdx + 1);
@@ -840,6 +847,11 @@ __aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32
         }
     }
     AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU_WAIT);
+#ifdef DEEPEP_MEGAMOE_TIMER
+    // Shared tiles above are productive work. Only time the remaining flag wait.
+    MegaMoeAivStageScope ready(gmmAddrInfo.trainingTimer, MegaMoeTrainTimer::AivStage::AIV_GMM1_WAIT,
+                               expertIdx, gmmAddrInfo.trainingRowInExpert + m, rows, n, cols);
+#endif
     WaitUntilGmFlagEquals(statusAddr, roundTag);
 }
 
@@ -857,7 +869,8 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueGeneric(WorkSet& workSet, const P
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
-        WaitGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx);
+        WaitGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx, mLoc, nLoc,
+                           Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
         if constexpr (IsGmm1Interleaved) {
             Gmm1Aiv0PrefetchInterleavedEpilogueTileGeneric<MakeLayoutC, ElementC, IsWaveFlagGrained>(
                 config, workSet.gmC, workSet.metaInfoGm, activationQuantOp, gmmAddrInfo, expertBeforeCnt, actualShape,
@@ -999,7 +1012,8 @@ __aicore__ inline void Gmm1Aiv1PrefetchEpilogueA8W4(WorkSet& workSet, const Para
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         AscendTimerTileScope tileTimer(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU, mLoc, nLoc,
                                        Get<M_VALUE>(actualShape), Config::GMM1_TILE_N);
-        WaitGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx);
+        WaitGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx, mLoc, nLoc,
+                           Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
         Gmm1Aiv1PrefetchEpilogueTileA8W4<ElementC, MakeLayoutC, IsWaveFlagGrained>(
             activationQuantOp, workSet.gmC, workSet.metaInfoGm, gmmAddrInfo, config, actualShape, mLoc, nLoc,
             expertBeforeCnt);

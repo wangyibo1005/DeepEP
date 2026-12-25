@@ -80,13 +80,38 @@ DYNAMIC_NAMES = [
     "AIV_PIPELINE_WAIT",
     "AIC_PIPELINE_PUBLISH",
     "AIV_PIPELINE_PUBLISH",
+    "AIV_FORWARD_STAGE",
 ]
+
+# The optional four pipeline families precede the new forward family.
+# Captures made before AIV_FORWARD_STAGE ended at 32 or 36 families.
+DYNAMIC_SCHEMAS = {
+    32: DYNAMIC_NAMES[:32],
+    33: DYNAMIC_NAMES[:32] + DYNAMIC_NAMES[-1:],
+    36: DYNAMIC_NAMES[:36],
+    37: DYNAMIC_NAMES,
+}
+
+AIV_FORWARD_STAGES = {
+    0x1101: "AIV_INPUT_QUANT",
+    0x1102: "AIV_RESET",
+    0x1103: "AIV_INPUT_SYNC_WAIT",
+    0x1104: "AIV_SHARED_GATE_UP_WAIT",
+    0x1105: "AIV_COUNT_READY_WAIT",
+    0x1106: "AIV_GMM1_WAIT",
+    0x1107: "AIV_SWIGLU_MTE2",
+    0x1108: "AIV_GMM2_WAIT",
+    0x1109: "AIV_SCRATCH_WAIT",
+    0x110A: "AIV_COMBINE_DRAIN",
+    0x110B: "AIV_FINAL_SYNC_WAIT",
+    0x110C: "AIV_EXPORT_COUNTS",
+}
 
 
 def layout(cores, capacity, *, with_waves=False, fixed_count=len(FIXED_NAMES), dynamic_count=len(DYNAMIC_NAMES)):
     if not 0 < cores <= 192 or cores % 3 or not 0 < capacity <= 16384:
         raise ValueError("invalid training Timer lane count or capacity")
-    if dynamic_count not in (32, len(DYNAMIC_NAMES)):
+    if dynamic_count not in DYNAMIC_SCHEMAS:
         raise ValueError("unsupported training Timer dynamic family count")
     items = fixed_count + dynamic_count * capacity
     stride = (items * 2 + 15) // 16 * 16

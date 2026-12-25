@@ -249,6 +249,41 @@ private:
     int index_ = -1;
 };
 
+// Use only at native AIV stage boundaries. No extra fence, wait deduplication
+// or pipe drain. Non-tile stages have no expert coordinates in the trace.
+class MegaMoeAivStageScope {
+public:
+    __aicore__ inline MegaMoeAivStageScope(MegaMoeTrainTimerDevice* timer, MegaMoeTrainTimer::AivStage stage,
+                                          uint32_t expert = 0, uint32_t row = 0, uint32_t rows = 1,
+                                          uint32_t n = uint32_t(-1), uint32_t columns = 0, uint32_t tileM = 256)
+        : timer_(g_coreType == AscendC::AIV ? timer : nullptr)
+    {
+        if (!timer_) return;
+        // Keep one flag wait per GMM tile in its own existing family. The
+        // extra family then needs at most two MTE2 records per activation
+        // tile on AIV0, or one drain and one slot wait per wave on AIV1.
+        using Stage = MegaMoeTrainTimer::AivStage;
+        if (stage == Stage::AIV_GMM1_WAIT) type_ = MegaMoeTrainTimer::AIV_SWIGLU_WAIT;
+        if (stage == Stage::AIV_GMM2_WAIT) type_ = MegaMoeTrainTimer::AIV_COMBINE_WAIT;
+        timer_->SetSlice(expert, row, rows);
+        timer_->SetTaskShape(tileM, 256, 0, 0, columns);
+        timer_->SetTaskContext(-1, static_cast<uint32_t>(stage));
+        index_ = timer_->BeginPassiveInterval(type_, n, 256);
+    }
+    __aicore__ inline void End()
+    {
+        if (!timer_) return;
+        timer_->EndPassiveInterval(type_, index_);
+        timer_ = nullptr;
+    }
+    __aicore__ inline ~MegaMoeAivStageScope() { End(); }
+
+private:
+    MegaMoeTrainTimerDevice* timer_;
+    MegaMoeTrainTimer::DynamicTimingType type_ = MegaMoeTrainTimer::AIV_FORWARD_STAGE;
+    int index_ = -1;
+};
+
 class MegaMoeTrainTimerWaitScope {
 public:
     __aicore__ inline MegaMoeTrainTimerWaitScope(MegaMoeTrainTimerDevice* timer,

@@ -774,6 +774,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     auto flushUrmaCombine = [&]() __aicore__ {
 #ifdef DEEPEP_MEGAMOE_UDMA
         if (wideUrmaPeers ? dirtyUrmaPeers.Empty<true>() : dirtyUrmaPeers.Empty<false>()) return;
+        MegaMoeAivStageScope drain(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_COMBINE_DRAIN);
         const uint32_t qp = ForwardUdmaQueueForOwner(params_, blockIdx_);
         if (wideUrmaPeers) MegaMoeUrma::DrainForwardPeers<true>(dirtyUrmaPeers, qp);
         else MegaMoeUrma::DrainForwardPeers<false>(dirtyUrmaPeers, qp);
@@ -855,7 +856,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
                 if (!blocking && ReadGmByPassDCache(flag) < int32_t(gmm2TilesPerMGroup_)) return false;
                 // Logical group counters only increase after FIX. A successful
                 // training probe already observed every N tile, even with slot reuse.
-                if (!TopkWeightsPrefetch || blocking) WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                if (!TopkWeightsPrefetch || blocking) {
+                    MegaMoeAivStageScope ready(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_GMM2_WAIT,
+                                               e, expertRow + owned.start, owned.count);
+                    WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                }
                 MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COMBINE, e,
                                                     expertRow + owned.start, owned.count);
                 // Routing metadata stays at the logical address under slot reuse.
@@ -902,6 +907,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         if (slots && producedWaves >= slots) {
             auto* released = reinterpret_cast<__gm__ int32_t*>(params_.workspaceInfo.scratchReleased);
             const auto expected = (producedWaves / slots) * gmmExecutionConfig_.blockJob.totalJobs;
+            if (trainingTimer_) trainingTimer_->SetWave(producedWaves);
+            MegaMoeAivStageScope reuse(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_SCRATCH_WAIT);
             WaitUntilGmFlagAtLeast(released + (producedWaves % slots) * INT_CACHELINE, int32_t(expected));
         }
         const auto range = PlanWave(produced, WaveWidth(producedWaves));
@@ -1305,6 +1312,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             MegaMoeTrainTimerFixedScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COUNT_EXCHANGE);
             PrepareMoeExpertTokenCountTable(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
         } else if (shared_) {
+            MegaMoeAivStageScope gateUp(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_SHARED_GATE_UP_WAIT);
             WaitForAllCoreFlags(SharedFlag(SharedWaveFlag::GateUpDone), GetBlockNum());
         }
     }
@@ -1312,6 +1320,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     if constexpr (g_coreType == AIV && CombineQuantMode == COMBINE_NO_QUANT) {
         if (GetSubBlockIdx() == 1U) {
             DispatchAndSendReadyRows();
+            MegaMoeAivStageScope counts(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_EXPORT_COUNTS);
             ExportCompactExpertTokenCounts(commonConfig_, countWorkspace_, params_, tokenDispatchScratch_);
             return;
         }
@@ -1368,6 +1377,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 while (ReadGmByPassDCache(ready) == 0 && activation.RunTile()) {
                 }
             }
+            MegaMoeAivStageScope counts(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_COUNT_READY_WAIT);
             WaitForMoeExpertTokenCountReady(params_.workspaceInfo.flagSendCntCalToUpdParamsPtr, countWorkspace_, 0U);
         }
         if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
@@ -1550,7 +1560,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 auto* flag = counters + (sent.globalTokenIndex / L1_TILE_M_256 + e) * INT_CACHELINE;
                 const auto owned = GetRotatedBalancedTokenRange(count, aivCoreIdx_, blockAivNum_, sent.globalTokenIndex);
                 if (owned.count) {
-                    WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                    {
+                        MegaMoeAivStageScope ready(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_GMM2_WAIT,
+                                                   e, sent.tokenIndexInExpert + owned.start, owned.count);
+                        WaitUntilGmFlagAtLeast(flag, gmm2TilesPerMGroup_);
+                    }
                     MegaMoeTrainTimerPassiveScope timer(trainingTimer_, MegaMoeTrainTimer::AIV_COMBINE, e,
                                                         sent.tokenIndexInExpert + owned.start, owned.count);
                     const uint64_t physical = slots ? uint64_t(finalWaveIdx % slots) * mGroupsPerWave_ * GMM1_TILE_M +
@@ -1636,6 +1650,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     ProcessMoeExpertStages();
 
     if constexpr (g_coreType == AIV) {
+        MegaMoeAivStageScope sync(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_FINAL_SYNC_WAIT);
         PipeBarrier<PIPE_ALL>();
         SyncAll<true>();
     }
@@ -1805,6 +1820,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     // 阶段 1：AIV 完成本卡输入量化、路由 mask 推送和 flag 清零。
     exceptionDump_.UpdateStage(MegaMoeImpl::Stage::INPUT_PREPARE);
     const SharedMXPair sharedX = shared_ && shared_->useRoutedQuantizedX ? shared_->mxX : SharedMXPair{};
+    MegaMoeAivStageScope inputQuant(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_INPUT_QUANT);
     bool batched = false;
     if constexpr (g_coreType == AIV && TopkWeightsPrefetch && QuantMode != E2M1_QUANT &&
                   Std::IsSame<TopkWeightsType, float>::value && sizeof(ActivationType) == 1) {
@@ -1818,6 +1834,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         QuantizeLocalTokens<QuantMode, QuantOutType, ActivationType, TopkWeightsType, TopkWeightsPrefetch>(
             aivJob_, commonConfig_, params_, quantProcessConfig_, quantProcessScratch_, sharedX);
     }
+    inputQuant.End();
     if (!shared_) {
         GatherAndSendExpertCompactRoutes(aivJob_, commonConfig_, params_, g_winRankAddr_, sendMaskConfig_,
                                          sendMaskScratch_, trainingTimer_);
@@ -1831,6 +1848,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             }
         }
     }
+    MegaMoeAivStageScope reset(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_RESET);
     ResetSyncStatus<TopkWeightsPrefetch>(aivJob_, params_, resetBatchElementCount_, resetTensor_);
     if (sharedExpertNum_ > 0) {
         // 可选：为共享专家拆分连续布局的输入数据与 scale。
@@ -1841,7 +1859,11 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
             PipeBarrier<PIPE_ALL>();
         }
     }
-    SyncAll<false>();  // AIC 等待 AIV 完成输入准备与 flag 清零后再进入计算
+    reset.End();
+    {
+        MegaMoeAivStageScope sync(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_INPUT_SYNC_WAIT);
+        SyncAll<false>();  // AIC 等待 AIV 完成输入准备与 flag 清零后再进入计算
+    }
 
     ProcessGmmPipeline();
 

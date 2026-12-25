@@ -22,11 +22,13 @@ def timer(monkeypatch):
     return importlib.import_module("deep_ep_experimental.megamoe.timer.bf16.trace_parser")
 
 
-def raw_buffer(timer, phase=0, *, with_waves=False, fixed_count=None):
+def raw_buffer(timer, phase=0, *, with_waves=False, fixed_count=None, dynamic_count=None):
     p = timer.p
     if fixed_count is None:
         fixed_count = len(p.FIXED_NAMES)
-    layout = p.layout(3, 2, with_waves=with_waves, fixed_count=fixed_count)
+    if dynamic_count is None:
+        dynamic_count = len(p.DYNAMIC_NAMES)
+    layout = p.layout(3, 2, with_waves=with_waves, fixed_count=fixed_count, dynamic_count=dynamic_count)
     raw = array("q", [0]) * layout["elements"]
     if with_waves:
         raw[layout["waves"] :] = array("q", [-1]) * (layout["elements"] - layout["waves"])
@@ -39,7 +41,7 @@ def raw_buffer(timer, phase=0, *, with_waves=False, fixed_count=None):
             2,
             phase,
             fixed_count,
-            len(p.DYNAMIC_NAMES),
+            dynamic_count,
             7,
             258,
             129,
@@ -55,18 +57,18 @@ def raw_buffer(timer, phase=0, *, with_waves=False, fixed_count=None):
     return raw, layout
 
 
-def put_event(timer, raw, layout, name, index, start, end, *, m=384, tile_m=192, wave=None, core=0):
+def put_event(timer, raw, layout, name, index, start, end, *, m=384, tile_m=192, wave=None, core=0, flags=0):
     p = timer.p
-    family = p.DYNAMIC_NAMES.index(name)
+    family = p.DYNAMIC_SCHEMAS[raw[6]].index(name)
     logical = raw[5] + family * layout["capacity"] + index
     if wave is not None:
         raw[layout["waves"] + core * layout["wave_stride"] + logical] = wave
     start_offset = p.HEADER_WORDS + core * layout["stride"] + logical * 2
     raw[start_offset : start_offset + 2] = array("q", [start, end])
     raw[layout["counts"] + core * layout["count_stride"] + family] = index + 1
-    offset = layout["metadata"] + ((core * len(p.DYNAMIC_NAMES) + family) * layout["capacity"] + index) * 7
+    offset = layout["metadata"] + ((core * raw[6] + family) * layout["capacity"] + index) * 7
     raw[offset : offset + 7] = array(
-        "q", [(3 << 32) | m, (2 << 32) | 66, (tile_m << 32) | 256, 258, (256 << 32) | 128, 0, 0]
+        "q", [(3 << 32) | m, (2 << 32) | 66, (tile_m << 32) | 256, 258, (256 << 32) | 128, flags, 0]
     )
 
 
@@ -84,8 +86,37 @@ def test_legacy_32_family_capture_still_decodes(timer, tmp_path):
     assert info["bytes"] == path.stat().st_size
 
 
-def test_pipeline_flag_identity_survives_decode(timer, tmp_path):
-    raw, layout = raw_buffer(timer, phase=1, with_waves=True)
+@pytest.mark.parametrize("dynamic_count", [33, 37])
+def test_forward_aiv_stages_keep_all_waits_and_physical_lanes(timer, tmp_path, dynamic_count):
+    raw, layout = raw_buffer(timer, with_waves=True, dynamic_count=dynamic_count)
+    for i in range(2):
+        t = 102000 + i * 5000
+        put_event(timer, raw, layout, "AIV_SWIGLU_WAIT", i, t, t + 1000, core=1, flags=0x1106, wave=3)
+        put_event(timer, raw, layout, "AIV_FORWARD_STAGE", i, t + 1000, t + 2000, core=1, flags=0x1107, wave=3)
+        put_event(timer, raw, layout, "AIV_SWIGLU", i, t + 2000, t + 4000, core=1, wave=3)
+        put_event(timer, raw, layout, "AIV_COMBINE_WAIT", i, t, t + 2000, core=2, flags=0x1108, wave=1)
+    put_event(timer, raw, layout, "AIV_FORWARD_STAGE", 0, 100000, 101000, core=2, flags=0x1101)
+    put_event(timer, raw, layout, "AIV_FORWARD_STAGE", 1, 115000, 117000, core=2, flags=0x110B)
+    (tmp_path / "rank_0_forward_time.bin").write_bytes(raw.tobytes())
+    trace = timer.export_rank(tmp_path, 0, include_wait=True)
+    v0 = [e for e in trace if e["tid"] == "group_0_AIV_0"]
+    v1 = [e for e in trace if e["tid"] == "group_0_AIV_1"]
+    assert [(e["args"]["event_family"], e["dur"]) for e in v0] == [
+        ("AIV_GMM1_WAIT", 1), ("AIV_SWIGLU_MTE2", 1), ("AIV_SWIGLU", 2)
+    ] * 2
+    assert all(e["args"]["wave_id"] == 3 and e["args"]["expert_id"] == 2 for e in v0)
+    assert [e["name"] for e in v1] == [
+        "AIV_INPUT_QUANT", "wave_1_AIV_GMM2_WAIT_0", "wave_1_AIV_GMM2_WAIT_1", "AIV_FINAL_SYNC_WAIT"
+    ]
+    assert "expert_id" not in v1[0]["args"] and "row_start" not in v1[-1]["args"]
+    assert [e["cat"] for e in v1] == ["aiv_op", "dependency_wait", "dependency_wait", "dependency_wait"]
+    work = timer.export_rank(tmp_path, 0, include_wait=False)
+    assert [e["name"] for e in work] == [e["name"] for e in trace if not e["args"]["is_wait"]]
+
+
+@pytest.mark.parametrize("dynamic_count", [36, 37])
+def test_pipeline_flag_identity_survives_decode(timer, tmp_path, dynamic_count):
+    raw, layout = raw_buffer(timer, phase=1, with_waves=True, dynamic_count=dynamic_count)
     name = "AIC_PIPELINE_PUBLISH"
     put_event(timer, raw, layout, name, 0, 102000, 103000, core=0)
     family = timer.p.DYNAMIC_NAMES.index(name)
@@ -166,6 +197,10 @@ def test_schema_matches_device_header(timer):
         body = re.sub(r"^\s*#(?:ifdef|endif)[^\n]*", "", body, flags=re.M)
         names = [x.split("=")[0].strip() for x in body.split(",") if x.strip() and sentinel not in x]
         assert names == expected
+    stages = re.search(r"enum class AivStage.*?\{(.*?)\};", header, re.S)[1]
+    assert {int(value, 16): name for name, value in re.findall(r"(AIV_\w+) = (0x\w+)", stages)} == (
+        timer.p.AIV_FORWARD_STAGES
+    )
 
 
 def test_real_tile_coordinates_and_multiple_wait_intervals(timer, tmp_path):

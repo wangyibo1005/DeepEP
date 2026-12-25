@@ -82,7 +82,25 @@ enum DynamicTimingType {
     AIC_PIPELINE_PUBLISH,
     AIV_PIPELINE_PUBLISH,
 #endif
+    AIV_FORWARD_STAGE,
     DYNAMIC_TYPE_COUNT
+};
+
+// W8A8 passive forward intervals, distinguished by task_flags.
+// Keep in sync with the training trace decoder.
+enum class AivStage : uint32_t {
+    AIV_INPUT_QUANT = 0x1101,
+    AIV_RESET = 0x1102,
+    AIV_INPUT_SYNC_WAIT = 0x1103,
+    AIV_SHARED_GATE_UP_WAIT = 0x1104,
+    AIV_COUNT_READY_WAIT = 0x1105,
+    AIV_GMM1_WAIT = 0x1106,
+    AIV_SWIGLU_MTE2 = 0x1107,
+    AIV_GMM2_WAIT = 0x1108,
+    AIV_SCRATCH_WAIT = 0x1109,
+    AIV_COMBINE_DRAIN = 0x110a,
+    AIV_FINAL_SYNC_WAIT = 0x110b,
+    AIV_EXPORT_COUNTS = 0x110c,
 };
 
 constexpr int64_t kMagic = 0x44455054524e5431LL;  // DEPTRNT1

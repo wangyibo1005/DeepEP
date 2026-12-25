@@ -85,9 +85,12 @@ for rank in {0..7}; do
 done
 "$py" -m deep_ep_experimental.megamoe.timer.bf16 "$timer" \
     --ranks 0-7 --include-wait --output-dir "$out/traces"
-"$py" - <<'PY'
+"$py" - "$mode" <<'PY'
+from collections import Counter
 import json
 from pathlib import Path
+import sys
+
 for phase in ("forward", "backward"):
     path = Path("traces", f"all_rank_{phase}_trace.json")
     events = json.loads(path.read_bytes())["traceEvents"]
@@ -95,5 +98,16 @@ for phase in ("forward", "backward"):
     if ranks != set(range(8)):
         raise SystemExit(f"{path} has unexpected ranks: {sorted(ranks)}")
     print(f"{path.resolve()}  ({len(events)} events, 8 ranks)")
+    if phase == "forward":
+        counts = Counter((e["args"]["rank"], e["args"]["event_family"]) for e in events if e["ph"] == "X")
+        markers = ("AIV_SHARED_GATE_UP_WAIT", "AIV_GMM1_WAIT", "AIV_SWIGLU_MTE2", "AIV_GMM2_WAIT", "AIV_FINAL_SYNC_WAIT")
+        print("Rank 0 AIV events:", " ".join(f"{name}={counts[0, name]}" for name in markers))
+        missing = [rank for rank in sorted(ranks) if not counts[rank, "AIV_SWIGLU_MTE2"]]
+        if missing:
+            print(f"No routed SwiGLU load markers on ranks {missing}. Rebuild with --build and collect a new trace.")
+        elif sys.argv[1] != "--export-only":
+            for rank in ranks:
+                if counts[rank, "AIV_SWIGLU_MTE2"] != counts[rank, "AIV_SWIGLU"]:
+                    raise SystemExit(f"Rank {rank}: routed SwiGLU load and activation counts differ")
     del events
 PY
