@@ -95,6 +95,8 @@ def arguments():
     parser.add_argument("--topk-weight-values", choices=("bf16-rounded", "full"))
     parser.add_argument("--skip", choices=("precision", "performance"))
     parser.add_argument("--timer", action="store_true")
+    parser.add_argument("--ep8-overlap", choices=("baseline", "overlap"),
+                        help="Run the external msprof experiment with one extra Timer pair")
     parser.add_argument("--reverse-check", action="store_true", help="Bitwise-check three distinct microbatches in reverse backward order")
     parser.add_argument(
         "--microbatches",
@@ -104,6 +106,10 @@ def arguments():
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parse_training_args(parser)
+    if args.ep8_overlap and (
+        args.skip != "precision" or args.kernel_benchmark != "device" or not args.timer or args.warmup
+    ):
+        parser.error("Use run_w8a8_ep8_trace.sh --overlap for the EP8 msprof experiment")
     if getattr(args, "zero_routed_w2", False):
         if args.skip != "performance" or args.timer or args.shared_expert == "off":
             parser.error("--zero-routed-w2 requires --skip performance, a shared expert and no --timer")
@@ -780,13 +786,17 @@ def main():
 
             if args.skip != "performance" or args.timer:
                 report["kernel_gap_ms"] = args.kernel_gap_ms
-            if args.skip != "performance":
+            if args.ep8_overlap:
+                from experiments.megamoe.tests.w8a8.ep8_overlap import run_experiment
+
+                report.update(run_experiment(args, op, dy, report_group, forward, bench_backward))
+            elif args.skip != "performance":
                 names = {"forward": "mega_moe_w8a8_training_forward", "backward": "mega_moe_w8a8_backward"}
                 report["kernel_ms"] = profile_calls(
                     bench_forward, bench_backward, names, args, args.output / f"rank_{rank}_profiler.json", report_group
                 )
                 report["kernel_alignment"] = args.kernel_benchmark
-            if args.timer:
+            if args.timer and not args.ep8_overlap:
                 from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
                 def snapshot():

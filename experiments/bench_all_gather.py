@@ -1,10 +1,9 @@
-"""Single-node HCCL AllGather on eight Ascend NPUs.
+"""Single-node HCCL AllGather on eight Ascend NPUs with 21 MiB of BF16 input per rank.
 
-python3 -m torch.distributed.run --standalone --nproc-per-node=8 experiments/bench_all_gather.py --mib 20
+python3 -m torch.distributed.run --standalone --nproc-per-node=8 experiments/bench_all_gather.py
 """
 
 import argparse
-import math
 import os
 from statistics import mean
 
@@ -12,17 +11,13 @@ from statistics import mean
 RANKS = 8
 TOTAL = 100
 WARMUP = 10
-TARGET_US = 500.0
+INPUT_MIB = 21
 MIB = 1 << 20
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    # 7 peers x 20 MiB / 500 us corresponds to ~294 GB/s per NPU.
-    parser.add_argument("--mib", type=float, default=20.0, help="BF16 input MiB per rank (default 20)")
-    args = parser.parse_args()
-    if not math.isfinite(args.mib) or args.mib < 2 / MIB:
-        parser.error("--mib must be finite and large enough for one BF16 element")
+    parser.parse_args()
     if int(os.getenv("WORLD_SIZE", "0")) != RANKS or int(os.getenv("LOCAL_WORLD_SIZE", "0")) != RANKS:
         parser.error("Launch on one node with torchrun --standalone --nproc-per-node=8")
 
@@ -36,7 +31,7 @@ def main():
     dist.init_process_group("hccl")
     try:
         rank = dist.get_rank()
-        elements = round(args.mib * MIB / 2)
+        elements = INPUT_MIB * MIB // 2  # BF16 uses two bytes per element.
         x = torch.full((elements,), rank, device=device, dtype=torch.bfloat16)
         out = x.new_empty((RANKS * elements,))
         start = torch.npu.Event(enable_timing=True)
@@ -67,8 +62,6 @@ def main():
             print(f"BF16 per rank: input {size_mib:.3f} MiB, output {RANKS * size_mib:.3f} MiB")
             print("Rank 0-7 mean (us):", " ".join(f"{t:.2f}" for t in per_rank))
             print(f"AllGather mean (calls {WARMUP + 1}-{TOTAL}, all ranks): {avg_us:.2f} us")
-            if avg_us > 0:
-                print(f"Estimated next size for {TARGET_US:.0f} us: --mib {size_mib * TARGET_US / avg_us:.3f}")
     finally:
         dist.destroy_process_group()
 

@@ -3,6 +3,7 @@
 #   bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --build  # install wheel and run
 #   bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh          # reuse installed wheel
 #   bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --export-only /path/to/timer
+#   bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --overlap [100]
 set -euo pipefail
 root=$PWD
 train="$root/experiments/megamoe/tests/w8a8/run_training.py"
@@ -11,7 +12,13 @@ py=$("${PYTHON:-python3}" -c 'import sys; print(sys.executable)')
 mode=${1:-run}
 case "$mode:$#" in
     run:0|--build:1|--dry-run:1|--export-only:2) ;;
-    *) echo "Usage: bash $0 [--build | --dry-run | --export-only TIMER_DIRECTORY]" >&2; exit 2 ;;
+    --overlap:1|--overlap:2)
+        loops=${2:-100}
+        [[ $loops =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive number of rounds" >&2; exit 2; }
+        command -v msprof >/dev/null || { echo "Source CANN to put msprof on PATH" >&2; exit 2; }
+        unset ASCEND_LAUNCH_BLOCKING
+        ;;
+    *) echo "Usage: bash $0 [--build | --dry-run | --export-only TIMER_DIRECTORY | --overlap [ROUNDS]]" >&2; exit 2 ;;
 esac
 
 args=(
@@ -21,8 +28,13 @@ args=(
     --weight-quant 2d --topk-weight-dtype fp32 --topk-weight-values full
     --weight-grad-dtype fp32 --weight-grad-out --no-save-dispatched-x
     --save-gmm1-output bf16 --shared-gmm1-save-type bf16 --swiglu-limit 10
-    --kernel-benchmark device --timer --warmup 1 --loops 1 --skip precision
+    --kernel-benchmark device --timer --skip precision
 )
+if [[ $mode == --overlap ]]; then
+    args+=(--warmup 0 --loops "$loops")
+else
+    args+=(--warmup 1 --loops 1)
+fi
 if [[ $mode == --dry-run ]]; then
     "$py" -B -c 'from experiments.megamoe.tests.w8a8.run_training import arguments; print(arguments())' \
         "${args[@]}" --output EP8_PREVIEW
@@ -65,6 +77,17 @@ if torch.npu.device_count() != 8:
 sys.argv.pop(0)
 runpy.run_path(sys.argv[0], run_name="__main__")
 PY
+    if [[ $mode == --overlap ]]; then
+        for case_name in baseline overlap; do
+            mkdir "$out/$case_name"
+            "$py" -m torch.distributed.run --standalone --nproc-per-node=8 \
+                "$root/experiments/megamoe/tests/w8a8/ep8_overlap.py" "$out/$case_name" \
+                "$out/worker.py" "$train" "${args[@]}" --ep8-overlap "$case_name" --output "$out/$case_name" \
+                2>&1 | tee "$out/$case_name/run.log"
+        done
+        "$py" "$root/experiments/megamoe/scripts/ep8_overlap_report.py" "$out"
+        exit
+    fi
     "$py" -m torch.distributed.run --standalone --nproc-per-node=8 \
         worker.py "$train" "${args[@]}" --output "$out" 2>&1 | tee run.log
     "$py" - <<'PY'

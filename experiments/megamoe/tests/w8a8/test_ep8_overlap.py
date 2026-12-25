@@ -1,0 +1,202 @@
+"""Host-only checks for launch order, msprof pairing and merged Timer traces."""
+
+import csv
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from experiments.megamoe.scripts import ep8_overlap_report as report
+from experiments.megamoe.tests.w8a8.ep8_overlap import wrap_launch
+
+
+@pytest.mark.parametrize("concurrent", [True, False])
+def test_native_order(concurrent):
+    calls = []
+    phases = []
+
+    def submit():
+        calls.append("allgather")
+        return SimpleNamespace(wait=lambda: calls.append("wait"))
+
+    for phase in report.KERNELS:
+        wrapped = wrap_launch(
+            lambda x: calls.append(x) or x,
+            phase,
+            submit=submit if concurrent else None,
+            rendezvous=lambda: calls.append("barrier"),
+            launches=phases,
+        )
+        assert wrapped(phase) == phase
+    assert phases == ["forward", "backward"]
+    expected = []
+    for phase in phases:
+        expected += ["barrier", "allgather", phase, "wait"] if concurrent else ["barrier", phase]
+    assert calls == expected
+
+
+def test_pairing_and_offset():
+    mm = report.span("1750000000000123.125", "23.5")
+    ag = report.span("1750000000000122.500", "9")
+    assert report.metrics(mm, ag) == dict(ag_us=9, ag_lead_us=0.625, overlap_us=8.375)
+    assert report.metrics(mm, report.span(1, 2))["overlap_us"] == 0
+    assert report.metrics(mm, None)["overlap_us"] is None
+    kernels = [(report.span(500, 30), "forward"), (report.span(1000, 30), "backward")]
+    assert report.pair_gathers(kernels, [report.span(460, 50)]) is None
+    assert report.pair_gathers(kernels, [report.span(450, 100), report.span(480, 30)]) is None
+
+
+def make_run(root, loops):
+    for case in report.CASES:
+        folder = root / case
+        concurrent = case == "overlap"
+        traces = folder / "traces"
+        traces.mkdir(parents=True)
+        ranks = []
+        for rank in range(report.RANKS):
+            ranks.append(
+                dict(
+                    rank=rank,
+                    measured_pairs=loops,
+                    timer_pairs=1,
+                    timer_exact=True,
+                    all_gather_per_phase=int(concurrent),
+                    pair_sha256=["ok"],
+                )
+            )
+            path = folder / "msprof" / f"rank_{rank}"
+            path.mkdir(parents=True)
+            events = [
+                dict(ph="M", name="process_name", pid=1, args=dict(name="Communication")),
+                dict(ph="M", name="process_name", pid=2, args=dict(name="CANN Runtime")),
+                dict(ph="X", name="HcomAllGather", pid=1, ts=10, dur=4),
+            ]
+            with (path / "op_summary_0.csv").open("w", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["Op Name", "Task Start Time(us)", "Task Duration(us)"])
+                for i in range(loops + 1):
+                    for j, (phase, kernel) in enumerate(report.KERNELS.items()):
+                        t = 10000 * (i + 1) + 5000 * j
+                        # Make the final diagnostic obviously different from the measured rounds.
+                        dur = 3500 if i == loops else 1000 + rank + 200 * concurrent
+                        writer.writerow([kernel + "_shared", t, dur])
+                        if concurrent:
+                            for pid in (1, 2):
+                                events.append(
+                                    dict(
+                                        name=f"hcom_allGather__{i}",
+                                        ph="X",
+                                        pid=pid,
+                                        ts=t - 125,
+                                        dur=500 if pid == 1 else 1,
+                                    )
+                                )
+            report.write_trace(path / "msprof_0.json", events)
+            for phase in report.KERNELS:
+                start = 0 if phase == "forward" else 8500
+                report.write_trace(
+                    traces / f"rank_{rank}_{phase}_detail_trace.json",
+                    [dict(args=dict(event_family="KERNEL_TIMING"), ts=start)],
+                )
+                report.write_trace(
+                    traces / f"rank_{rank}_{phase}_trace.json",
+                    [dict(name="tile", ts=start + 10, dur=25, pid=f"rank{rank}", tid="aiv", ph="X")],
+                )
+        (folder / "report.json").write_text(json.dumps(dict(config=dict(loops=loops), passed=True, ep=8, ranks=ranks)))
+
+
+def test_full_experiment(tmp_path):
+    make_run(tmp_path, 100)
+    report.analyze(tmp_path)
+    result = json.loads((tmp_path / "comparison.json").read_text())
+    for phase in report.KERNELS:
+        assert result["comparison"][phase]["delta_us"] == 200
+        assert result["baseline"][phase]["rank_max"]["mean_us"] == 1007
+        stats = result["overlap"][phase]
+        assert stats["observed"] == stats["with_overlap"] == 800
+        assert stats["ag_mean_us"] == 500
+        assert stats["overlap_mean_us"] == 375
+        assert stats["timer_overlap_us_by_rank"] == [375] * 8
+        trace = tmp_path / "overlap" / "traces" / f"all_rank_{phase}_trace.json"
+        events = json.loads(trace.read_text())["traceEvents"]
+        assert len(events) == 24
+        assert [(e["ts"], e["dur"]) for e in events[:3]] == [(125, 3500), (0, 500), (135, 25)]
+    with (tmp_path / "overlap" / "samples.csv").open() as f:
+        samples = list(csv.DictReader(f))
+    assert len(samples) == 1616
+    assert sum(r["timer"] == "False" for r in samples) == 1600
+    assert len(json.loads((tmp_path / "overlap/traces/performance_trace.json").read_text())["traceEvents"]) == 3200
+
+
+def test_missing_communication_never_fabricates_overlap(tmp_path):
+    make_run(tmp_path, 2)
+    path = tmp_path / "overlap/msprof/rank_0"
+    report.write_trace(path / "msprof_0.json", [])
+    rows, _, source = report.read_rank(path, 2, True)
+    assert source is None and all(ag is None for _, _, ag in rows)
+    with pytest.raises(ValueError, match="alternating"):
+        report.read_rank(path, 3, True)
+
+
+@pytest.mark.parametrize("case", ["baseline", "overlap"])
+def test_100_pairs_then_one_timer_pair(monkeypatch, tmp_path, case):
+    from contextlib import nullcontext
+    import sys
+    from unittest.mock import MagicMock
+
+    from experiments.megamoe.tests.w8a8.ep8_overlap import run_experiment
+
+    torch = MagicMock()
+    dist = torch.distributed
+    dist.get_rank.return_value = 0
+    dist.get_world_size.return_value = 8
+    x = torch.full.return_value
+    out = x.new_empty.return_value
+    out.view.return_value.__getitem__.return_value.contiguous.return_value.cpu.return_value.tolist.return_value = list(
+        range(8)
+    )
+    capture = MagicMock()
+    capture.__enter__.return_value = capture
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    modules = {
+        "torch": torch,
+        "torch.distributed": dist,
+        "deep_ep_experimental.megamoe.timer.bf16.capture": SimpleNamespace(TimerCapture=lambda op: capture),
+        "deep_ep_experimental.megamoe.timer.bf16.trace_parser": SimpleNamespace(export_rank=MagicMock()),
+        "experiments.megamoe.tests.training_kernel_benchmark": SimpleNamespace(
+            finish_previous=MagicMock(), device_entry=lambda mode: nullcontext()
+        ),
+        "experiments.megamoe.tests.w8a8.dispatch_rebuild": SimpleNamespace(digest=str),
+    }
+    for key, value in modules.items():
+        monkeypatch.setitem(sys.modules, key, value)
+    calls = []
+
+    class Plan:
+        def training_forward(self):
+            calls.append(("forward", capture.__enter__.called))
+            return "y", "counts"
+
+        def backward(self, y):
+            calls.append(("backward", capture.__enter__.called))
+            return ("dx",)
+
+    op = SimpleNamespace(
+        _plan=Plan(), _w8a8_backward_plan=Plan(), prepare=MagicMock(), _prepare_w8a8_backward=MagicMock()
+    )
+    args = SimpleNamespace(ep8_overlap=case, loops=100, seq=4096, kernel_gap_ms=2, output=tmp_path)
+    result = run_experiment(
+        args,
+        op,
+        SimpleNamespace(device="npu:0"),
+        None,
+        lambda with_counts: op._plan.training_forward(),
+        lambda y: op._w8a8_backward_plan.backward(y),
+    )
+    assert calls == [(phase, i == 100) for i in range(101) for phase in ("forward", "backward")]
+    assert result["timer_exact"] and result["measured_pairs"] == 100
+    assert dist.all_gather_into_tensor.call_count == (202 if case == "overlap" else 0)
+    if case == "overlap":
+        dist.all_gather_into_tensor.assert_called_with(out, x, async_op=True)
+        assert dist.all_gather_into_tensor.return_value.wait.call_count == 202
+        assert torch.full.call_args.args[0] == (21 * 1024 * 1024 // 2,)
