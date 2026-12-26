@@ -1,4 +1,4 @@
-# 单机 8 卡 AllGather 与 MegaMoE 并发实验
+# 单机 8 卡 AllGather 与 MegaMoE 串行和并行对照实验
 
 在仓库根目录使用已安装的 W8A8 Timer wheel、CANN 和可用的 HCCL 环境。环境准备见 [EP8 打点说明](README-w8a8-ep8-trace.md)。若之前已经能采集 W8A8 的前反向打点，只需同步实验脚本。确保 `msprof` 在 PATH 中，8 卡均空闲。
 
@@ -12,14 +12,17 @@ bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --overlap
 
 ## 每组的调用顺序
 
-| 组别 | 1 至 100 轮，仅 msprof | 第 101 轮，msprof 和核内 Timer |
+两组在 Forward 和 Backward 前都在同一条独立通信流上依次提交三次 `dist.all_gather_into_tensor(..., async_op=True)`。每组每卡每轮共提交 6 次实验用 AllGather，默认每组每卡共 606 次。两组的每卡 BF16 输入量相同。
+
+| 轮次 | Forward | Backward |
 | --- | --- | --- |
-| `baseline` | 每轮一次 Forward 和一次配套 Backward | 同样的前反向 |
-| `overlap` | Forward 和 Backward 前各发 21 → 10 → 5 MiB | Forward 前发 31.5 → 10 → 5 MiB，Backward 前发 105 → 10 → 5 MiB |
+| 第 1 至 100 轮，仅 msprof | 21 → 10 → 5 MiB | 21 → 10 → 5 MiB |
+| 第 101 轮，msprof 和核内 Timer | 31.5 → 10 → 5 MiB | 105 → 10 → 5 MiB |
 
-表中的数据量为每卡 BF16 输入。每个阶段在同一条独立 NPU Stream 上依次提交三次 `dist.all_gather_into_tensor(..., async_op=True)`，再在计算流上下发 MegaMoE，最后逐个调用通信的 `work.wait()`。每卡每轮共提交 6 次 AllGather，默认共 606 次。基线组不发实验用 AllGather。
+- `baseline` 串行执行。计算流先对三次通信逐个调用 `work.wait()`，第三次通信结束后才能执行 MegaMoE。脚本逐卡检查性能轮和打点轮的设备时间。如果第三次通信结束晚于 MegaMoE 启动，报告会指出阶段、卡号和轮次。
+- `overlap` 保持原来的下发顺序。先提交三次通信，随即下发 MegaMoE，再逐个调用 `work.wait()`。实际重叠程度以设备时间为准。
 
-只想看打点图时可以用 `--overlap 1`。指定 N 轮性能测试时，额外的第 N+1 轮只放大每个阶段的第一次通信。脚本用 msprof 采集实际起止时间。在并行组两张核内图的 `01 HCCL` 轨道上，点击三个方块可分别查看 `ag_index`、每卡输入量、实测耗时与重叠时间。是否重叠取决于设备执行情况。
+只想看打点图时可以用 `--overlap 1`。指定 N 轮性能测试时，额外的第 N+1 轮只放大每个阶段的第一次通信。脚本用 msprof 采集实际起止时间。在两组前反向核内图的 `01 HCCL` 轨道上，点击三个方块可分别查看 `ag_index`、每卡输入量、实测耗时与重叠时间。是否重叠取决于设备执行情况。
 
 在 `experiments/megamoe/tests/w8a8/ep8_overlap.py` 中，`timer_mib` 控制打点轮各阶段第一次通信的大小，`extra_mib = [10, 5]` 控制所有轮次追加的两次通信。三次通信使用独立的预分配缓冲区，前反向之间同步后复用。按默认设置，每卡通信输入和输出缓冲区合计在性能轮占 324 MiB，在打点轮占 1080 MiB。两组使用相同的缓冲区配置。
 
@@ -31,13 +34,19 @@ bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --overlap
 
 以终端打印的目录为根目录，先看 `comparison.json`。耗时单位均为微秒。
 
+**看并行能节省多少时间**，读 `comparison.forward.phase_reduction_pct` 和 `comparison.backward.phase_reduction_pct`。正数表示并行缩短了阶段总耗时，`phase_saved_us` 表示节省的微秒数。
+
+每张卡的 `phase_us` 从第一次通信和 MegaMoE 中较早的起点算起，到两边都执行完为止，包含中间空隙。每轮取 8 卡中最大的阶段耗时，再对性能轮求平均，得到各组的 `phase_rank_max.mean_us`。节省比例为（串行均值 − 并行均值）÷ 串行均值。打点轮只用于看流水。
+
+**看 MegaMoE 自身的耗时变化**，读 `slowdown_pct`。即使 kernel 自身变慢，重叠也可能缩短整个阶段。旧版无通信基线的结果会标为 `schedule.baseline = megamoe_only`，重新导出时不计算串行对比。
+
 | 文件 | 内容 |
 | --- | --- |
 | `comparison.json` | 分别对比 Forward、Backward 的均值、P50、P95、变化百分比和重叠统计 |
 | `baseline/rounds.csv`、`overlap/rounds.csv` | 每组 100 行，含每轮前反向分别取 8 卡最大值后的耗时 |
 | 各组的 `samples.csv` | 按 rank、轮次和阶段列出通信次数 `ag_count`、每卡输入总量 `ag_input_mib`、msprof 起点、耗时与重叠量。额外一轮标记为 `timer=True` |
 | 各组的 `traces/performance_trace.json` | 100 轮的 MegaMoE 和通信时间线，不含核内点位 |
-| 各组的 `traces/all_rank_forward_trace.json`、`traces/all_rank_backward_trace.json` | 额外一轮的打点图。并行组含 `01 HCCL` 轨道 |
+| 各组的 `traces/all_rank_forward_trace.json`、`traces/all_rank_backward_trace.json` | 额外一轮的打点图。两组都含 `01 HCCL` 轨道 |
 | 各组的 `msprof/rank_*/`、`timer/`、`report.json` | 原始 profiler 文件、核内 Timer 二进制及运行和校验信息 |
 
 - `slowdown_pct` 按每轮 8 卡最大 kernel 耗时的均值计算，正数表示变慢。`all_samples` 统计全部 800 条卡级样本，`rank_max_after_10` 另列去掉前 10 轮的结果。

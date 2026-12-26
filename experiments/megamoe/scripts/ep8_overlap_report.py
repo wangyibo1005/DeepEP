@@ -157,6 +157,12 @@ def metrics(mm, gathers):
     )
 
 
+def phase_us(mm, gathers):
+    if not gathers:
+        return None
+    return float(max(mm.end, gathers[-1].end) - min(mm.start, gathers[0].start))
+
+
 def tracks(rank, phase, index, mm, gathers, origin, capture, sizes):
     def event(lane, name, task, **details):
         return dict(
@@ -170,7 +176,14 @@ def tracks(rank, phase, index, mm, gathers, origin, capture, sizes):
             args=dict(rank=rank, phase=phase, iteration=index, timer=capture, **details),
         )
 
-    yield event("00 MegaMoE", f"MegaMoE {phase}", mm, ag_input_mib=sum(sizes) or None, **metrics(mm, gathers))
+    yield event(
+        "00 MegaMoE",
+        f"MegaMoE {phase}",
+        mm,
+        ag_input_mib=sum(sizes) or None,
+        phase_us=phase_us(mm, gathers),
+        **metrics(mm, gathers),
+    )
     for i, ag in enumerate(gathers):
         yield event(
             "01 HCCL",
@@ -216,11 +229,21 @@ def stats(values):
     )
 
 
-def summarize(rows, loops):
+def phase_maxima(rows, loops):
+    result = []
+    for i in range(loops):
+        values = [lane[i]["phase_us"] for lane in rows]
+        result.append(None if None in values else max(values))
+    return result
+
+
+def summarize(rows, loops, totals):
     # Matrix [iteration, rank]. Do not include the last instrumented pair.
     durations = [[rows[rank][i]["megamoe_us"] for rank in range(RANKS)] for i in range(loops)]
     slowest = [max(row) for row in durations]
     result = dict(pairs=loops, rank_max=stats(slowest), all_samples=stats([v for row in durations for v in row]))
+    if None not in totals:
+        result["phase_rank_max"] = stats(totals)
     if loops > 10:
         result["rank_max_after_10"] = stats(slowest[10:])
     samples = [r for lane in rows for r in lane[:loops] if r["ag_us"] is not None]
@@ -236,9 +259,9 @@ def summarize(rows, loops):
 
 
 def analyze_case(directory, loops, ranks):
-    concurrent = directory.name == "overlap"
+    has_ag = ranks[0]["all_gather_per_phase"] > 0
     measured, timer = [], dict.fromkeys(KERNELS, ())
-    if concurrent:
+    if has_ag:
         # Old runs have no extra gathers and may use the measured size throughout.
         extra = ranks[0].get("extra_all_gather_input_mib", [])
         measured = [ranks[0]["all_gather_input_mib"], *extra]
@@ -256,12 +279,18 @@ def analyze_case(directory, loops, ranks):
             step = i // 2 + 1
             capture = step > loops
             sizes = timer[phase] if capture else measured
+            if directory.name == "baseline" and ag and ag[-1].end > mm.start:
+                raise ValueError(
+                    f"Serial baseline rank {rank}, {phase} iteration {step}: last AllGather ended "
+                    f"{ag[-1].end - mm.start} us after MegaMoE started. Check msprof pairing and stream waits."
+                )
             row = dict(
                 rank=rank,
                 phase=phase,
                 iteration=step,
                 timer=capture,
                 megamoe_us=float(mm.duration),
+                phase_us=phase_us(mm, ag),
                 ag_input_mib=sum(sizes) or None,
                 ag_count=len(sizes),
                 **metrics(mm, ag),
@@ -280,17 +309,32 @@ def analyze_case(directory, loops, ranks):
         writer = csv.DictWriter(f, fieldnames=samples[0])
         writer.writeheader()
         writer.writerows(samples)
+    totals = {p: phase_maxima(lanes[p], loops) for p in KERNELS}
     with (directory / "rounds.csv").open("w", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["iteration", "forward_rank_max_us", "backward_rank_max_us"])
+        writer.writerow(
+            [
+                "iteration",
+                "forward_rank_max_us",
+                "backward_rank_max_us",
+                "forward_phase_rank_max_us",
+                "backward_phase_rank_max_us",
+            ]
+        )
         for i in range(loops):
-            writer.writerow([i + 1, *(max(lane[i]["megamoe_us"] for lane in lanes[p]) for p in KERNELS)])
+            writer.writerow(
+                [
+                    i + 1,
+                    *(max(lane[i]["megamoe_us"] for lane in lanes[p]) for p in KERNELS),
+                    *(totals[p][i] for p in KERNELS),
+                ]
+            )
     write_trace(directory / "traces" / "performance_trace.json", performance)
     result = {}
     for phase in KERNELS:
         overlay(directory, phase, captures[phase], loops, timer[phase])
-        result[phase] = summarize(lanes[phase], loops)
-        if concurrent:
+        result[phase] = summarize(lanes[phase], loops, totals[phase])
+        if has_ag:
             result[phase]["ag_input_mib"] = sum(measured)
             result[phase]["ag_sizes_mib"] = measured
             result[phase]["timer_ag_input_mib"] = sum(timer[phase])
@@ -302,9 +346,15 @@ def analyze_case(directory, loops, ranks):
 def analyze(root):
     reports = {c: json.loads((root / c / "report.json").read_bytes()) for c in CASES}
     loops = reports["baseline"]["config"]["loops"]
+    # Historical baseline captures launched MegaMoE alone. They can still be
+    # re-exported, but cannot provide a serial-vs-parallel phase comparison.
+    serial = any(r["all_gather_per_phase"] for r in reports["baseline"]["ranks"])
+    schedule = {"baseline": "serial" if serial else "megamoe_only", "overlap": "overlap"}
+    sizes = ("all_gather_input_mib", "extra_all_gather_input_mib", "timer_all_gather_input_mib")
     hashes = {}
     for case, report in reports.items():
         rows = report["ranks"]
+        has_ag = case == "overlap" or serial
         if (
             not report["passed"]
             or report["ep"] != RANKS
@@ -313,17 +363,18 @@ def analyze(root):
                 r["measured_pairs"] == loops
                 and r["timer_exact"]
                 and r["timer_pairs"] == 1
-                and r["all_gather_per_phase"]
-                == (1 + len(r.get("extra_all_gather_input_mib", [])) if case == "overlap" else 0)
-                and r.get("extra_all_gather_input_mib", []) == rows[0].get("extra_all_gather_input_mib", [])
-                and r.get("all_gather_input_mib") == rows[0].get("all_gather_input_mib")
-                and r.get("timer_all_gather_input_mib") == rows[0].get("timer_all_gather_input_mib")
+                and r["all_gather_per_phase"] == (1 + len(r.get("extra_all_gather_input_mib", [])) if has_ag else 0)
+                and r.get("all_gather_schedule", schedule[case]) == schedule[case]
+                and all(r.get(key) == rows[0].get(key) for key in sizes)
                 for r in rows
             )
         ):
             raise ValueError(f"{case}: incomplete run or Timer mismatch")
         hashes[case] = {r["rank"]: r["pair_sha256"] for r in rows}
+    if serial and any(reports["baseline"]["ranks"][0].get(k) != reports["overlap"]["ranks"][0].get(k) for k in sizes):
+        raise ValueError("Serial and overlap AllGather sizes differ")
     result = {c: analyze_case(root / c, loops, reports[c]["ranks"]) for c in CASES}
+    result["schedule"] = schedule
     result["outputs_equal"] = hashes["baseline"] == hashes["overlap"]
     result["comparison"] = {}
     complete = True
@@ -334,8 +385,18 @@ def analyze(root):
         hits = concurrent.get("with_overlap", 0)
         complete &= observed == RANKS * loops
         result["comparison"][phase] = dict(delta_us=b - a, slowdown_pct=100 * (b / a - 1))
+        if serial:
+            complete &= base.get("observed", 0) == RANKS * loops
+            if "phase_rank_max" in base and "phase_rank_max" in concurrent:
+                before, after = (s["phase_rank_max"]["mean_us"] for s in (base, concurrent))
+                reduction = 100 * (1 - after / before)
+                result["comparison"][phase].update(phase_saved_us=before - after, phase_reduction_pct=reduction)
+                print(
+                    f"{phase} AllGather + MegaMoE serial -> overlap: "
+                    f"{before:.2f} -> {after:.2f} us (time saved {reduction:+.2f}%)"
+                )
         print(
-            f"{phase} mean of per-round rank maxima: {a:.2f} -> {b:.2f} us ({100 * (b / a - 1):+.2f}%), "
+            f"{phase} MegaMoE kernel mean of per-round rank maxima: {a:.2f} -> {b:.2f} us ({100 * (b / a - 1):+.2f}%), "
             f"overlap observed in {hits}/{RANKS * loops} samples, {observed} paired"
         )
         print(

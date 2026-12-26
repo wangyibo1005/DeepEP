@@ -22,15 +22,22 @@ def profile_rank(output, application):
         raise RuntimeError(f"rank {rank} did not complete the Timer pair (see run.log)")
 
 
-def wrap_launch(method, phase, *, rendezvous, submit, launches):
+def wrap_launch(method, phase, *, rendezvous, submit, concurrent, launches):
+    def join(works):
+        # submit() has restored the caller's compute stream. Order its subsequent
+        # work after HCCL without inserting a device-wide host synchronization.
+        for work in works:
+            work.wait()
+
     def launch(*args, **kwargs):
         # Complete prior work, including framework quantization, BEFORE issuing HCCL.
         rendezvous()
-        works = submit(phase) if submit else ()
+        works = submit(phase)
+        if not concurrent:
+            join(works)
         result = method(*args, **kwargs)
-        # Only join after the native launch. Never put a wait between AG and MegaMoE.
-        for work in works:
-            work.wait()
+        if concurrent:
+            join(works)
         launches.append(phase)
         return result
 
@@ -96,7 +103,8 @@ def run_experiment(args, op, dy, report_group, forward, backward):
                 getattr(cls, method),
                 phase,
                 rendezvous=rendezvous,
-                submit=submit if concurrent else None,
+                submit=submit,
+                concurrent=concurrent,
                 launches=launches,
             )
             stack.enter_context(patch.object(cls, method, wrapper))
@@ -116,12 +124,11 @@ def run_experiment(args, op, dy, report_group, forward, backward):
 
     if launches != ["forward", "backward"] * (args.loops + 1):
         raise RuntimeError("Unexpected native launch count/order")
-    if concurrent:
-        # The two phases share storage. Check every final receive buffer.
-        for index, (_, received) in enumerate(buffers["backward"], 1):
-            samples = received.view(RANKS, -1)[:, 0].contiguous().cpu().tolist()
-            if samples != list(range(RANKS)):
-                raise RuntimeError(f"Unexpected AllGather {index} samples: {samples}")
+    # The two phases share storage. Check every final receive buffer.
+    for index, (_, received) in enumerate(buffers["backward"], 1):
+        samples = received.view(RANKS, -1)[:, 0].contiguous().cpu().tolist()
+        if samples != list(range(RANKS)):
+            raise RuntimeError(f"Unexpected AllGather {index} samples: {samples}")
     timer = args.output / "timer"
     capture.export(timer, parse=False)
     export_rank(timer, rank, include_wait=True, output_dir=args.output / "traces")
@@ -130,7 +137,8 @@ def run_experiment(args, op, dy, report_group, forward, backward):
         pair_sha256=plain,
         measured_pairs=args.loops,
         timer_pairs=1,
-        all_gather_per_phase=1 + len(extra_mib) if concurrent else 0,
+        all_gather_schedule="overlap" if concurrent else "serial",
+        all_gather_per_phase=1 + len(extra_mib),
         all_gather_input_mib=INPUT_MIB,
         timer_all_gather_input_mib=timer_mib,
         extra_all_gather_input_mib=extra_mib,
