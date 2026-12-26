@@ -145,9 +145,10 @@ def metrics(mm, ag):
     return dict(ag_us=float(ag.duration), ag_lead_us=float(mm.start - ag.start), overlap_us=float(overlap))
 
 
-def tracks(rank, phase, index, mm, ag, origin, capture):
+def tracks(rank, phase, index, mm, ag, origin, capture, ag_mib):
     args = dict(rank=rank, phase=phase, iteration=index, timer=capture, **metrics(mm, ag))
-    for lane, name, task in (("00 MegaMoE", f"MegaMoE {phase}", mm), ("01 HCCL", "AllGather 21 MiB", ag)):
+    args["ag_input_mib"] = ag_mib
+    for lane, name, task in (("00 MegaMoE", f"MegaMoE {phase}", mm), ("01 HCCL", f"AllGather {ag_mib} MiB", ag)):
         if task:
             yield dict(
                 ph="X",
@@ -165,7 +166,7 @@ def write_trace(path, events):
     path.write_text(json.dumps(dict(displayTimeUnit="ns", traceEvents=events), separators=(",", ":")))
 
 
-def overlay(directory, phase, captures, loops):
+def overlay(directory, phase, captures, loops, ag_mib):
     # Align each rank/phase separately. Timer cycles do not have the msprof epoch.
     # Preserve all observed durations. Do not stretch the kernel or AIV/AIC spans.
     combined = []
@@ -178,7 +179,7 @@ def overlay(directory, phase, captures, loops):
         anchor = min(e["ts"] for e in trace("detail_") if e["args"]["event_family"] == "KERNEL_TIMING")
         origin = min(mm.start, ag.start) if ag else mm.start
         offset = float(mm.start - origin) - anchor
-        combined.extend(tracks(rank, phase, loops + 1, mm, ag, origin, True))
+        combined.extend(tracks(rank, phase, loops + 1, mm, ag, origin, True, ag_mib))
         for event in trace(""):
             event["ts"] += offset
             combined.append(event)
@@ -214,8 +215,11 @@ def summarize(rows, loops):
     return result
 
 
-def analyze_case(directory, loops):
+def analyze_case(directory, loops, ranks):
     concurrent = directory.name == "overlap"
+    # Older captures used the performance size for both Timer phases.
+    measured_mib = ranks[0]["all_gather_input_mib"] if concurrent else None
+    timer_mib = ranks[0].get("timer_all_gather_input_mib", dict.fromkeys(KERNELS, measured_mib)) if concurrent else {}
     captures = {p: [] for p in KERNELS}
     lanes = {p: [] for p in KERNELS}
     performance, samples = [], []
@@ -227,12 +231,14 @@ def analyze_case(directory, loops):
         for i, (phase, mm, ag) in enumerate(tasks):
             step = i // 2 + 1
             capture = step > loops
+            ag_mib = timer_mib.get(phase) if capture else measured_mib
             row = dict(
                 rank=rank,
                 phase=phase,
                 iteration=step,
                 timer=capture,
                 megamoe_us=float(mm.duration),
+                ag_input_mib=ag_mib,
                 **metrics(mm, ag),
                 mm_start_us=str(mm.start),
                 ag_start_us=str(ag.start) if ag else None,
@@ -244,7 +250,7 @@ def analyze_case(directory, loops):
             if capture:
                 captures[phase].append((rank, mm, ag))
             else:
-                performance.extend(tracks(rank, phase, step, mm, ag, origin, False))
+                performance.extend(tracks(rank, phase, step, mm, ag, origin, False, ag_mib))
     with (directory / "samples.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=samples[0])
         writer.writeheader()
@@ -257,9 +263,11 @@ def analyze_case(directory, loops):
     write_trace(directory / "traces" / "performance_trace.json", performance)
     result = {}
     for phase in KERNELS:
-        overlay(directory, phase, captures[phase], loops)
+        overlay(directory, phase, captures[phase], loops, timer_mib.get(phase))
         result[phase] = summarize(lanes[phase], loops)
         if concurrent:
+            result[phase]["ag_input_mib"] = measured_mib
+            result[phase]["timer_ag_input_mib"] = timer_mib[phase]
             result[phase]["timer_overlap_us_by_rank"] = [metrics(mm, ag)["overlap_us"] for _, mm, ag in captures[phase]]
     return result
 
@@ -284,7 +292,7 @@ def analyze(root):
         ):
             raise ValueError(f"{case}: incomplete run or Timer mismatch")
         hashes[case] = {r["rank"]: r["pair_sha256"] for r in rows}
-    result = {c: analyze_case(root / c, loops) for c in CASES}
+    result = {c: analyze_case(root / c, loops, reports[c]["ranks"]) for c in CASES}
     result["outputs_equal"] = hashes["baseline"] == hashes["overlap"]
     result["comparison"] = {}
     complete = True
@@ -299,7 +307,10 @@ def analyze(root):
             f"{phase} mean of per-round rank maxima: {a:.2f} -> {b:.2f} us ({100 * (b / a - 1):+.2f}%), "
             f"overlap observed in {hits}/{RANKS * loops} samples, {observed} paired"
         )
-        print(f"  Timer pair overlap (us, rank 0-7): {concurrent['timer_overlap_us_by_rank']}")
+        print(
+            f"  Timer {concurrent['timer_ag_input_mib']} MiB overlap (us, rank 0-7): "
+            f"{concurrent['timer_overlap_us_by_rank']}"
+        )
         if observed:
             print(
                 f"  AllGather mean: {concurrent['ag_mean_us']:.2f} us, "

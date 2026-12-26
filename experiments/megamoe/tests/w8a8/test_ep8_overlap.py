@@ -15,7 +15,7 @@ def test_native_order(concurrent):
     calls = []
     phases = []
 
-    def submit():
+    def submit(phase):
         calls.append("allgather")
         return SimpleNamespace(wait=lambda: calls.append("wait"))
 
@@ -61,6 +61,8 @@ def make_run(root, loops):
                     timer_pairs=1,
                     timer_exact=True,
                     all_gather_per_phase=int(concurrent),
+                    all_gather_input_mib=21,
+                    timer_all_gather_input_mib={"forward": 31.5, "backward": 105},
                     pair_sha256=["ok"],
                 )
             )
@@ -119,13 +121,34 @@ def test_full_experiment(tmp_path):
         assert stats["timer_overlap_us_by_rank"] == [375] * 8
         trace = tmp_path / "overlap" / "traces" / f"all_rank_{phase}_trace.json"
         events = json.loads(trace.read_text())["traceEvents"]
+        size = 31.5 if phase == "forward" else 105
+        assert stats["timer_ag_input_mib"] == size
+        assert events[1]["name"] == f"AllGather {size} MiB"
+        assert events[1]["args"]["ag_input_mib"] == size
         assert len(events) == 24
         assert [(e["ts"], e["dur"]) for e in events[:3]] == [(125, 3500), (0, 500), (135, 25)]
     with (tmp_path / "overlap" / "samples.csv").open() as f:
         samples = list(csv.DictReader(f))
     assert len(samples) == 1616
     assert sum(r["timer"] == "False" for r in samples) == 1600
-    assert len(json.loads((tmp_path / "overlap/traces/performance_trace.json").read_text())["traceEvents"]) == 3200
+    assert {r["ag_input_mib"] for r in samples if r["timer"] == "False"} == {"21"}
+    assert {r["ag_input_mib"] for r in samples if r["timer"] == "True"} == {"31.5", "105"}
+    events = json.loads((tmp_path / "overlap/traces/performance_trace.json").read_text())["traceEvents"]
+    assert len(events) == 3200
+    assert {e["name"] for e in events if e["tid"] == "01 HCCL"} == {"AllGather 21 MiB"}
+
+
+def test_old_timer_preserves_21_mib(tmp_path):
+    make_run(tmp_path, 1)
+    path = tmp_path / "overlap/report.json"
+    data = json.loads(path.read_text())
+    for row in data["ranks"]:
+        del row["timer_all_gather_input_mib"]
+    path.write_text(json.dumps(data))
+    report.analyze(tmp_path)
+    for phase in report.KERNELS:
+        trace = tmp_path / f"overlap/traces/all_rank_{phase}_trace.json"
+        assert json.loads(trace.read_text())["traceEvents"][1]["name"] == "AllGather 21 MiB"
 
 
 def test_missing_communication_never_fabricates_overlap(tmp_path):
@@ -150,7 +173,8 @@ def test_100_pairs_then_one_timer_pair(monkeypatch, tmp_path, case):
     dist = torch.distributed
     dist.get_rank.return_value = 0
     dist.get_world_size.return_value = 8
-    x = torch.full.return_value
+    plain_x, x = MagicMock(), MagicMock()
+    torch.full.side_effect = [plain_x, x]
     out = x.new_empty.return_value
     out.view.return_value.__getitem__.return_value.contiguous.return_value.cpu.return_value.tolist.return_value = list(
         range(8)
@@ -197,6 +221,19 @@ def test_100_pairs_then_one_timer_pair(monkeypatch, tmp_path, case):
     assert result["timer_exact"] and result["measured_pairs"] == 100
     assert dist.all_gather_into_tensor.call_count == (202 if case == "overlap" else 0)
     if case == "overlap":
-        dist.all_gather_into_tensor.assert_called_with(out, x, async_op=True)
+        from unittest.mock import call
+
+        mib = 1 << 20
+        n = int(31.5 * mib) // 2
+        assert [c.args[0] for c in torch.full.call_args_list] == [(21 * mib // 2,), (105 * mib // 2,)]
+        plain_x.new_empty.assert_called_once_with((8 * 21 * mib // 2,))
+        x.new_empty.assert_called_once_with((8 * 105 * mib // 2,))
+        x.__getitem__.assert_called_once_with(slice(None, n))
+        out.__getitem__.assert_called_once_with(slice(None, n * 8))
+        assert dist.all_gather_into_tensor.call_args_list == [
+            call(plain_x.new_empty.return_value, plain_x, async_op=True)
+        ] * 200 + [
+            call(out.__getitem__.return_value, x.__getitem__.return_value, async_op=True),
+            call(out, x, async_op=True),
+        ]
         assert dist.all_gather_into_tensor.return_value.wait.call_count == 202
-        assert torch.full.call_args.args[0] == (21 * 1024 * 1024 // 2,)

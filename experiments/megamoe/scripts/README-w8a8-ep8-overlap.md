@@ -15,9 +15,13 @@ bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --overlap
 | 组别 | 1 至 100 轮，仅 msprof | 第 101 轮，msprof 和核内 Timer |
 | --- | --- | --- |
 | `baseline` | 每轮一次 Forward 和一次配套 Backward | 同样的前反向 |
-| `overlap` | 每轮先发 AllGather 再发 Forward，随后再发 AllGather 和 Backward | 同样的两次通信和前反向 |
+| `overlap` | Forward 和 Backward 前分别发一次每卡 21 MiB 的 AllGather | Forward 前每卡 31.5 MiB，Backward 前每卡 105 MiB |
 
-每次通信调用 HCCL 的 `dist.all_gather_into_tensor(..., async_op=True)`，每卡 BF16 输入 21 MiB，输出 168 MiB。通信使用单独的 NPU Stream 和预分配的缓冲区。下发点在框架准备完成后的原生算子入口，跟随当前训练脚本的 device barrier 配置。两组都在每个阶段前完成上一阶段的设备同步、默认 2 ms 间隔和 Gloo 对齐。并行组在 MegaMoE 下发后才调用通信的 `work.wait()`。输入及权重种子、EP8 均衡路由和算子参数保持一致。
+只想看打点图时可以用 `--overlap 1`。指定 N 轮性能测试时，只有额外的第 N+1 轮采用放大的通信量。脚本仍运行 msprof 来绘制 AllGather 的实际起止位置。直接打开并行组的两张核内图，查找 `AllGather 31.5 MiB` 和 `AllGather 105 MiB`。通信量增大能提高重叠机会，实际覆盖范围取决于设备执行情况。请勿用放大后的打点轮推断 21 MiB 的性能影响。
+
+每次通信调用 HCCL 的 `dist.all_gather_into_tensor(..., async_op=True)`，使用 BF16、单独的 NPU Stream 和预分配的缓冲区。性能轮每卡输出 168 MiB。打点轮前反向复用缓冲区，输出分别为 252 和 840 MiB，每卡最大输入加输出共 945 MiB。两组都在性能轮结束后才更换缓冲区，基线组不发 AllGather。
+
+下发点在框架准备完成后的原生算子入口，跟随当前训练脚本的 device barrier 配置。两组都在每个阶段前完成上一阶段的设备同步、默认 2 ms 间隔和 Gloo 对齐。并行组在 MegaMoE 下发后才调用通信的 `work.wait()`。输入及权重种子、EP8 均衡路由和算子参数保持一致。
 
 性能统计保留第 1 轮。额外的 Timer 轮次单独展示。脚本校验每组最后一轮性能样本与打点轮次的输出、计数和梯度摘要，同时对比两组的末轮摘要。本实验跳过独立小算子精度校验。
 
@@ -29,7 +33,7 @@ bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --overlap
 | --- | --- |
 | `comparison.json` | 分别对比 Forward、Backward 的均值、P50、P95、变化百分比和重叠统计 |
 | `baseline/rounds.csv`、`overlap/rounds.csv` | 每组 100 行，含每轮前反向分别取 8 卡最大值后的耗时 |
-| 各组的 `samples.csv` | 按 rank、轮次和阶段列出 msprof 起点、耗时与重叠量。额外一轮标记为 `timer=True` |
+| 各组的 `samples.csv` | 按 rank、轮次和阶段列出每卡通信输入量 `ag_input_mib`、msprof 起点、耗时与重叠量。额外一轮标记为 `timer=True` |
 | 各组的 `traces/performance_trace.json` | 100 轮的 MegaMoE 和通信时间线，不含核内点位 |
 | 各组的 `traces/all_rank_forward_trace.json`、`traces/all_rank_backward_trace.json` | 额外一轮的打点图。并行组含 `01 HCCL` 轨道 |
 | 各组的 `msprof/rank_*/`、`timer/`、`report.json` | 原始 profiler 文件、核内 Timer 二进制及运行和校验信息 |

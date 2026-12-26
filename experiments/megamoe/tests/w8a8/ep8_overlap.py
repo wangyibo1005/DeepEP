@@ -26,7 +26,7 @@ def wrap_launch(method, phase, *, rendezvous, submit, launches):
     def launch(*args, **kwargs):
         # Complete prior work, including framework quantization, BEFORE issuing HCCL.
         rendezvous()
-        work = submit() if submit else None
+        work = submit(phase) if submit else None
         result = method(*args, **kwargs)
         # Only join after the native launch. Never put a wait between AG and MegaMoE.
         if work is not None:
@@ -55,11 +55,18 @@ def run_experiment(args, op, dy, report_group, forward, backward):
     op._prepare_w8a8_backward(dy)
     # Allocate the same buffers in both cases, including on the first measured call.
     stream = torch.npu.Stream()
-    x = torch.full((INPUT_MIB * MIB // 2,), rank, dtype=torch.bfloat16, device=dy.device)
-    out = x.new_empty((x.numel() * RANKS,))
+    timer_mib = {"forward": INPUT_MIB * 1.5, "backward": INPUT_MIB * 5}
+
+    def allocate(mib):
+        elements = int(mib * MIB) // 2
+        x = torch.full((elements,), rank, dtype=torch.bfloat16, device=dy.device)
+        return x, x.new_empty((elements * RANKS,))
+
+    buffers = dict.fromkeys(timer_mib, allocate(INPUT_MIB))
     launches = []
 
-    def submit():
+    def submit(phase):
+        x, out = buffers[phase]
         with torch.npu.stream(stream):
             return dist.all_gather_into_tensor(out, x, async_op=True)
 
@@ -92,6 +99,13 @@ def run_experiment(args, op, dy, report_group, forward, backward):
             stack.enter_context(patch.object(cls, method, wrapper))
         for i in range(args.loops):
             plain = pair(i == args.loops - 1)
+        # The final measured pair is synchronized. Reuse one larger allocation
+        # across the two Timer launches, which are separated by finish_previous.
+        buffers.clear()
+        x, out = allocate(timer_mib["backward"])
+        n = int(timer_mib["forward"] * MIB) // 2
+        buffers["forward"] = (x[:n], out[: n * RANKS])
+        buffers["backward"] = (x, out)
         with TimerCapture(op) as capture:
             timed = pair(True)
 
@@ -112,6 +126,7 @@ def run_experiment(args, op, dy, report_group, forward, backward):
         timer_pairs=1,
         all_gather_per_phase=int(concurrent),
         all_gather_input_mib=INPUT_MIB,
+        timer_all_gather_input_mib=timer_mib,
     )
 
 
