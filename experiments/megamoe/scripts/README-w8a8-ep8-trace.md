@@ -2,7 +2,7 @@
 
 目标是在一台 8 卡 Ascend 950 上运行一次训练前反向采集，拿到带等待事件的 Perfetto 时间线。测试程序自动生成输入、路由和权重，无需模型文件或数据集。
 
-要测量前向和反向与每卡连续三次 AllGather（21、10、5 MiB） 并发时的耗时变化，见 [EP8 双流对照实验](README-w8a8-ep8-overlap.md)。
+要对比 MegaMoE 与 AllGather 串行和并行的耗时（前向 3 次通信，反向 4 次通信），见 [EP8 双流对照实验](README-w8a8-ep8-overlap.md)。
 
 **已有匹配的 Timer wheel** 时，在加载好 CANN 的仓库根目录运行下列命令，然后看第 5 步。
 

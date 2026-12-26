@@ -89,10 +89,20 @@ def read_timeline(directory):
     return sorted(kernels), sorted(gathers)
 
 
+def by_phase(value):
+    # Older reports used a single count and list of extra sizes for both phases.
+    if not isinstance(value, dict):
+        return dict.fromkeys(KERNELS, value)
+    if value.keys() != KERNELS.keys():
+        raise ValueError("Expected both forward and backward AllGather configuration")
+    return value
+
+
 def pair_gathers(kernels, candidates, per_phase=1):
     # Plan preparation uses small HCCL all_gather_object calls. After setup
     # only the experiment issues HCCL gathers. Report collection uses Gloo.
-    total = len(kernels) * per_phase
+    counts = by_phase(per_phase)
+    total = sum(counts[phase] for _, phase in kernels)
     if len(candidates) < total:
         return None
     chosen = candidates[-total:]
@@ -102,8 +112,10 @@ def pair_gathers(kernels, candidates, per_phase=1):
     if any(a.end > b.start for a, b in zip(chosen, chosen[1:])):
         return None
     groups = []
-    for i in range(len(kernels)):
-        group = chosen[i * per_phase : (i + 1) * per_phase]
+    offset = 0
+    for i, (_, phase) in enumerate(kernels):
+        group = chosen[offset : offset + counts[phase]]
+        offset += counts[phase]
         if i and group[0].start < kernels[i - 1][0].end:
             return None
         if i + 1 < len(kernels) and group[-1].end > kernels[i + 1][0].start:
@@ -129,17 +141,19 @@ def read_rank(directory, loops, per_phase):
             f"found {len(kernels)} matching tasks in {source}. Check msprof exports and kernel names."
         )
     ags, ag_source = [()] * len(kernels), None
-    if per_phase:
+    counts = by_phase(per_phase)
+    total = sum(counts[phase] for phase in expected)
+    if total:
         if timeline is None:
             timeline = read_timeline(directory)
         for label, candidates in (("Communication", timeline[1]), ("op_summary", csv_ag)):
-            paired = pair_gathers(kernels, candidates, per_phase)
+            paired = pair_gathers(kernels, candidates, counts)
             if paired:
                 ags, ag_source = paired, label
                 break
         if not ag_source:
             print(
-                f"WARNING {directory}: cannot pair {len(kernels) * per_phase} HCCL spans "
+                f"WARNING {directory}: cannot pair {total} HCCL spans "
                 f"(timeline={len(timeline[1])}, op_summary={len(csv_ag)}). Overlap is unknown."
             )
     return [(phase, mm, ag) for (mm, phase), ag in zip(kernels, ags, strict=True)], source, ag_source
@@ -259,26 +273,28 @@ def summarize(rows, loops, totals):
 
 
 def analyze_case(directory, loops, ranks):
-    has_ag = ranks[0]["all_gather_per_phase"] > 0
-    measured, timer = [], dict.fromkeys(KERNELS, ())
+    counts = by_phase(ranks[0]["all_gather_per_phase"])
+    has_ag = any(counts.values())
+    measured, timer = by_phase(()), by_phase(())
     if has_ag:
         # Old runs have no extra gathers and may use the measured size throughout.
-        extra = ranks[0].get("extra_all_gather_input_mib", [])
-        measured = [ranks[0]["all_gather_input_mib"], *extra]
-        first = ranks[0].get("timer_all_gather_input_mib", dict.fromkeys(KERNELS, measured[0]))
-        timer = {p: [first[p], *extra] for p in KERNELS}
+        extra = by_phase(ranks[0].get("extra_all_gather_input_mib", []))
+        first = ranks[0]["all_gather_input_mib"]
+        timer_first = by_phase(ranks[0].get("timer_all_gather_input_mib", first))
+        measured = {p: [first, *extra[p]] for p in KERNELS}
+        timer = {p: [timer_first[p], *extra[p]] for p in KERNELS}
     captures = {p: [] for p in KERNELS}
     lanes = {p: [] for p in KERNELS}
     performance, samples = [], []
     for rank in range(RANKS):
-        tasks, source, ag_source = read_rank(directory / "msprof" / f"rank_{rank}", loops, len(measured))
+        tasks, source, ag_source = read_rank(directory / "msprof" / f"rank_{rank}", loops, counts)
         origin = min(t.start for t in (tasks[0][1], *tasks[0][2]))
         for phase in KERNELS:
             lanes[phase].append([])
         for i, (phase, mm, ag) in enumerate(tasks):
             step = i // 2 + 1
             capture = step > loops
-            sizes = timer[phase] if capture else measured
+            sizes = timer[phase] if capture else measured[phase]
             if directory.name == "baseline" and ag and ag[-1].end > mm.start:
                 raise ValueError(
                     f"Serial baseline rank {rank}, {phase} iteration {step}: last AllGather ended "
@@ -335,8 +351,8 @@ def analyze_case(directory, loops, ranks):
         overlay(directory, phase, captures[phase], loops, timer[phase])
         result[phase] = summarize(lanes[phase], loops, totals[phase])
         if has_ag:
-            result[phase]["ag_input_mib"] = sum(measured)
-            result[phase]["ag_sizes_mib"] = measured
+            result[phase]["ag_input_mib"] = sum(measured[phase])
+            result[phase]["ag_sizes_mib"] = measured[phase]
             result[phase]["timer_ag_input_mib"] = sum(timer[phase])
             result[phase]["timer_ag_sizes_mib"] = timer[phase]
             result[phase]["timer_overlap_us_by_rank"] = [metrics(mm, ag)["overlap_us"] for _, mm, ag in captures[phase]]
@@ -348,13 +364,15 @@ def analyze(root):
     loops = reports["baseline"]["config"]["loops"]
     # Historical baseline captures launched MegaMoE alone. They can still be
     # re-exported, but cannot provide a serial-vs-parallel phase comparison.
-    serial = any(r["all_gather_per_phase"] for r in reports["baseline"]["ranks"])
+    serial = any(any(by_phase(r["all_gather_per_phase"]).values()) for r in reports["baseline"]["ranks"])
     schedule = {"baseline": "serial" if serial else "megamoe_only", "overlap": "overlap"}
     sizes = ("all_gather_input_mib", "extra_all_gather_input_mib", "timer_all_gather_input_mib")
     hashes = {}
     for case, report in reports.items():
         rows = report["ranks"]
         has_ag = case == "overlap" or serial
+        extra = by_phase(rows[0].get("extra_all_gather_input_mib", [])) if rows else {}
+        counts = {p: 1 + len(v) if has_ag else 0 for p, v in extra.items()}
         if (
             not report["passed"]
             or report["ep"] != RANKS
@@ -363,7 +381,7 @@ def analyze(root):
                 r["measured_pairs"] == loops
                 and r["timer_exact"]
                 and r["timer_pairs"] == 1
-                and r["all_gather_per_phase"] == (1 + len(r.get("extra_all_gather_input_mib", [])) if has_ag else 0)
+                and by_phase(r["all_gather_per_phase"]) == counts
                 and r.get("all_gather_schedule", schedule[case]) == schedule[case]
                 and all(r.get(key) == rows[0].get(key) for key in sizes)
                 for r in rows

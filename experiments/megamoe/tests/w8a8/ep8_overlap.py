@@ -64,6 +64,7 @@ def run_experiment(args, op, dy, report_group, forward, backward):
     stream = torch.npu.Stream()
     timer_mib = {"forward": INPUT_MIB * 1.5, "backward": INPUT_MIB * 5}
     extra_mib = [10, 5]
+    backward_extra_mib = [10]
 
     def allocate(mib):
         elements = int(mib * MIB) // 2
@@ -72,8 +73,21 @@ def run_experiment(args, op, dy, report_group, forward, backward):
 
     # Separate receive buffers for outstanding collectives. Reuse across phases
     # only after finish_previous has synchronized the preceding launches.
-    extra = [allocate(size) for size in extra_mib]
-    buffers = dict.fromkeys(timer_mib, [allocate(INPUT_MIB), *extra])
+    shared = [allocate(size) for size in extra_mib]
+    backward_only = [allocate(size) for size in backward_extra_mib]
+    extra = {"forward": shared, "backward": shared + backward_only}
+
+    def prepare_buffers(sizes):
+        largest = max(sizes.values())
+        x, out = allocate(largest)
+        result = {}
+        for phase, size in sizes.items():
+            n = int(size * MIB) // 2
+            first = (x, out) if size == largest else (x[:n], out[: n * RANKS])
+            result[phase] = [first, *extra[phase]]
+        return result
+
+    buffers = prepare_buffers(dict.fromkeys(timer_mib, INPUT_MIB))
     launches = []
 
     def submit(phase):
@@ -113,12 +127,7 @@ def run_experiment(args, op, dy, report_group, forward, backward):
         # The final measured pair is synchronized. Reuse one larger allocation
         # across the two Timer launches, which are separated by finish_previous.
         buffers.clear()
-        largest = max(timer_mib.values())
-        x, out = allocate(largest)
-        for phase, size in timer_mib.items():
-            n = int(size * MIB) // 2
-            first = (x, out) if size == largest else (x[:n], out[: n * RANKS])
-            buffers[phase] = [first, *extra]
+        buffers = prepare_buffers(timer_mib)
         with TimerCapture(op) as capture:
             timed = pair(True)
 
@@ -138,10 +147,10 @@ def run_experiment(args, op, dy, report_group, forward, backward):
         measured_pairs=args.loops,
         timer_pairs=1,
         all_gather_schedule="overlap" if concurrent else "serial",
-        all_gather_per_phase=1 + len(extra_mib),
+        all_gather_per_phase={phase: len(pairs) for phase, pairs in buffers.items()},
         all_gather_input_mib=INPUT_MIB,
         timer_all_gather_input_mib=timer_mib,
-        extra_all_gather_input_mib=extra_mib,
+        extra_all_gather_input_mib={"forward": extra_mib, "backward": [*extra_mib, *backward_extra_mib]},
     )
 
 

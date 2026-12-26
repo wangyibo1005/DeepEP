@@ -12,19 +12,19 @@ bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --overlap
 
 ## 每组的调用顺序
 
-两组在 Forward 和 Backward 前都在同一条独立通信流上依次提交三次 `dist.all_gather_into_tensor(..., async_op=True)`。每组每卡每轮共提交 6 次实验用 AllGather，默认每组每卡共 606 次。两组的每卡 BF16 输入量相同。
+两组都在同一条独立通信流上提交 AllGather，Forward 前依次提交 3 次，Backward 前依次提交 4 次。每次调用 `dist.all_gather_into_tensor(..., async_op=True)`。每组每卡每轮共提交 7 次实验用 AllGather，默认每组每卡共 707 次。两组的每卡 BF16 输入量相同。
 
 | 轮次 | Forward | Backward |
 | --- | --- | --- |
-| 第 1 至 100 轮，仅 msprof | 21 → 10 → 5 MiB | 21 → 10 → 5 MiB |
-| 第 101 轮，msprof 和核内 Timer | 31.5 → 10 → 5 MiB | 105 → 10 → 5 MiB |
+| 第 1 至 100 轮，仅 msprof | 21 → 10 → 5 MiB | 21 → 10 → 5 → 10 MiB |
+| 第 101 轮，msprof 和核内 Timer | 31.5 → 10 → 5 MiB | 105 → 10 → 5 → 10 MiB |
 
-- `baseline` 串行执行。计算流先对三次通信逐个调用 `work.wait()`，第三次通信结束后才能执行 MegaMoE。脚本逐卡检查性能轮和打点轮的设备时间。如果第三次通信结束晚于 MegaMoE 启动，报告会指出阶段、卡号和轮次。
-- `overlap` 保持原来的下发顺序。先提交三次通信，随即下发 MegaMoE，再逐个调用 `work.wait()`。实际重叠程度以设备时间为准。
+- `baseline` 串行执行。计算流先对本阶段的通信逐个调用 `work.wait()`，本阶段最后一次通信结束后才能执行 MegaMoE。脚本逐卡检查性能轮和打点轮的设备时间。如果本阶段最后一次通信结束晚于 MegaMoE 启动，报告会指出阶段、卡号和轮次。
+- `overlap` 保持原来的下发顺序。先提交本阶段全部通信，随即下发 MegaMoE，再逐个调用 `work.wait()`。实际重叠程度以设备时间为准。
 
-只想看打点图时可以用 `--overlap 1`。指定 N 轮性能测试时，额外的第 N+1 轮只放大每个阶段的第一次通信。脚本用 msprof 采集实际起止时间。在两组前反向核内图的 `01 HCCL` 轨道上，点击三个方块可分别查看 `ag_index`、每卡输入量、实测耗时与重叠时间。是否重叠取决于设备执行情况。
+只想看打点图时可以用 `--overlap 1`。指定 N 轮性能测试时，额外的第 N+1 轮只放大每个阶段的第一次通信。脚本用 msprof 采集实际起止时间。在两组前反向核内图的 `01 HCCL` 轨道上，点击各通信方块可查看 `ag_index`、每卡输入量、实测耗时与重叠时间。Backward 的两次 10 MiB 通信分别对应 `ag_index=2` 和 `ag_index=4`。
 
-在 `experiments/megamoe/tests/w8a8/ep8_overlap.py` 中，`timer_mib` 控制打点轮各阶段第一次通信的大小，`extra_mib = [10, 5]` 控制所有轮次追加的两次通信。三次通信使用独立的预分配缓冲区，前反向之间同步后复用。按默认设置，每卡通信输入和输出缓冲区合计在性能轮占 324 MiB，在打点轮占 1080 MiB。两组使用相同的缓冲区配置。
+在 `experiments/megamoe/tests/w8a8/ep8_overlap.py` 中，`timer_mib` 控制打点轮各阶段第一次通信的大小，`extra_mib = [10, 5]` 控制前反向共有的两次追加通信，`backward_extra_mib = [10]` 控制仅在反向末尾追加的通信。每次通信使用独立的预分配缓冲区，前反向之间同步后复用。按默认设置，每卡通信输入和输出缓冲区合计在性能轮占 414 MiB，在打点轮占 1170 MiB。两组使用相同的缓冲区配置。
 
 下发点位于框架准备完成后的原生算子入口，跟随当前训练脚本的 device barrier 配置。两组都在每个阶段前完成上一阶段的设备同步、默认 2 ms 间隔和 Gloo 对齐。输入及权重种子、EP8 均衡路由和算子参数保持一致。
 
@@ -50,7 +50,7 @@ bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --overlap
 | 各组的 `msprof/rank_*/`、`timer/`、`report.json` | 原始 profiler 文件、核内 Timer 二进制及运行和校验信息 |
 
 - `slowdown_pct` 按每轮 8 卡最大 kernel 耗时的均值计算，正数表示变慢。`all_samples` 统计全部 800 条卡级样本，`rank_max_after_10` 另列去掉前 10 轮的结果。
-- `ag_lead_us` 等于 MegaMoE 起点减去第一次通信起点，正数表示通信先开始。`ag_us` 为三次通信耗时之和，`overlap_us` 为三次通信各自与同卡 MegaMoE 执行区间重叠的时间之和，均不计通信之间的空隙。0 表示观测到串行，空值表示缺少可信的通信区间。`with_overlap` 为有交集的卡级样本数，满值为 800。并发时的实际通信时长可能偏离单测的 500 μs。
+- `ag_lead_us` 等于 MegaMoE 起点减去第一次通信起点，正数表示通信先开始。`ag_us` 为本阶段各次通信耗时之和，`overlap_us` 为本阶段各次通信各自与同卡 MegaMoE 执行区间重叠的时间之和，均不计通信之间的空隙。0 表示观测到串行，空值表示缺少可信的通信区间。`with_overlap` 为有交集的卡级样本数，满值为 800。并发时的实际通信时长可能偏离单测的 500 μs。
 - 性能图以每卡第一个实验任务为原点。核内图按每卡、每个阶段单独对齐，把最早的 `KERNEL_TIMING` 起点映射到该轮 msprof 的 MegaMoE 起点，保留 Timer 的相对间隔和时长。核内点位与通信的对齐有 kernel 入口开销带来的误差。跨卡绝对起点不可比较。计算重叠只使用 msprof 的设备时间。
 - 第 101 轮可能因 Timer 缓冲区初始化及打点开销改变重叠情况。定量结论以性能轮次为准。若 msprof 找不到完整的通信区间，解析器会保留可用的耗时和核内图，提示检查 Communication 层及 `op_summary`，不会用 500 μs 补画。
 
