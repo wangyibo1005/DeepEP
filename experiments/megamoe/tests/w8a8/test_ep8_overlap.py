@@ -16,8 +16,8 @@ def test_native_order(concurrent):
     phases = []
 
     def submit(phase):
-        calls.append("allgather")
-        return SimpleNamespace(wait=lambda: calls.append("wait"))
+        calls.extend(["ag1", "ag2", "ag3"])
+        return [SimpleNamespace(wait=lambda: calls.append("wait")) for _ in range(3)]
 
     for phase in report.KERNELS:
         wrapped = wrap_launch(
@@ -31,22 +31,24 @@ def test_native_order(concurrent):
     assert phases == ["forward", "backward"]
     expected = []
     for phase in phases:
-        expected += ["barrier", "allgather", phase, "wait"] if concurrent else ["barrier", phase]
+        expected += (
+            ["barrier", "ag1", "ag2", "ag3", phase, "wait", "wait", "wait"] if concurrent else ["barrier", phase]
+        )
     assert calls == expected
 
 
 def test_pairing_and_offset():
     mm = report.span("1750000000000123.125", "23.5")
     ag = report.span("1750000000000122.500", "9")
-    assert report.metrics(mm, ag) == dict(ag_us=9, ag_lead_us=0.625, overlap_us=8.375)
-    assert report.metrics(mm, report.span(1, 2))["overlap_us"] == 0
+    assert report.metrics(mm, [ag]) == dict(ag_us=9, ag_lead_us=0.625, overlap_us=8.375)
+    assert report.metrics(mm, [report.span(1, 2)])["overlap_us"] == 0
     assert report.metrics(mm, None)["overlap_us"] is None
     kernels = [(report.span(500, 30), "forward"), (report.span(1000, 30), "backward")]
     assert report.pair_gathers(kernels, [report.span(460, 50)]) is None
     assert report.pair_gathers(kernels, [report.span(450, 100), report.span(480, 30)]) is None
 
 
-def make_run(root, loops):
+def make_run(root, loops, *, multi=False):
     for case in report.CASES:
         folder = root / case
         concurrent = case == "overlap"
@@ -66,6 +68,8 @@ def make_run(root, loops):
                     pair_sha256=["ok"],
                 )
             )
+            if multi:
+                ranks[-1].update(extra_all_gather_input_mib=[10, 5], all_gather_per_phase=3 if concurrent else 0)
             path = folder / "msprof" / f"rank_{rank}"
             path.mkdir(parents=True)
             events = [
@@ -83,6 +87,12 @@ def make_run(root, loops):
                         dur = 3500 if i == loops else 1000 + rank + 200 * concurrent
                         writer.writerow([kernel + "_shared", t, dur])
                         if concurrent:
+                            if multi:
+                                # Leave real gaps between device spans to catch overcounting.
+                                for offset, duration in [(400, 200), (650, 100)]:
+                                    events.append(
+                                        dict(name="HcomAllGather", ph="X", pid=1, ts=t + offset, dur=duration)
+                                    )
                             for pid in (1, 2):
                                 events.append(
                                     dict(
@@ -138,6 +148,37 @@ def test_full_experiment(tmp_path):
     assert {e["name"] for e in events if e["tid"] == "01 HCCL"} == {"AllGather 21 MiB"}
 
 
+def test_three_collectives_per_phase(tmp_path):
+    make_run(tmp_path, 2, multi=True)
+    report.analyze(tmp_path)
+    result = json.loads((tmp_path / "comparison.json").read_text())
+    folder = tmp_path / "overlap"
+    for phase, first in (("forward", 31.5), ("backward", 105)):
+        stats = result["overlap"][phase]
+        assert stats["ag_sizes_mib"] == [21, 10, 5]
+        assert stats["ag_input_mib"] == 36
+        assert stats["observed"] == stats["with_overlap"] == 16
+        assert stats["ag_mean_us"] == 800
+        assert stats["overlap_mean_us"] == 675
+        assert stats["timer_overlap_us_by_rank"] == [675] * 8
+        assert stats["timer_ag_sizes_mib"] == [first, 10, 5]
+        events = json.loads((folder / f"traces/all_rank_{phase}_trace.json").read_text())["traceEvents"]
+        assert len(events) == 8 * 5
+        comm = events[1:4]
+        assert [e["name"] for e in comm] == [f"AllGather {mib} MiB" for mib in [first, 10, 5]]
+        assert [e["args"]["ag_index"] for e in comm] == [1, 2, 3]
+        assert [e["args"]["overlap_us"] for e in comm] == [375, 200, 100]
+        assert [e["ts"] for e in comm] == [0, 525, 775]
+    events = json.loads((folder / "traces/performance_trace.json").read_text())["traceEvents"]
+    assert len(events) == 8 * 2 * 2 * 4
+    assert [e["args"]["ag_input_mib"] for e in events[:4]] == [36, 21, 10, 5]
+    with (folder / "samples.csv").open() as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == 8 * 3 * 2
+    assert {r["ag_count"] for r in rows} == {"3"}
+    assert {r["ag_input_mib"] for r in rows if r["timer"] == "True"} == {"46.5", "120"}
+
+
 def test_old_timer_preserves_21_mib(tmp_path):
     make_run(tmp_path, 1)
     path = tmp_path / "overlap/report.json"
@@ -155,10 +196,20 @@ def test_missing_communication_never_fabricates_overlap(tmp_path):
     make_run(tmp_path, 2)
     path = tmp_path / "overlap/msprof/rank_0"
     report.write_trace(path / "msprof_0.json", [])
-    rows, _, source = report.read_rank(path, 2, True)
-    assert source is None and all(ag is None for _, _, ag in rows)
+    rows, _, source = report.read_rank(path, 2, 3)
+    assert source is None and all(not ag for _, _, ag in rows)
     with pytest.raises(ValueError, match="alternating"):
-        report.read_rank(path, 3, True)
+        report.read_rank(path, 3, 3)
+
+
+def test_missing_middle_gather_rejects_shifted_groups(tmp_path):
+    make_run(tmp_path, 2, multi=True)
+    path = tmp_path / "overlap/msprof/rank_0/msprof_0.json"
+    events = json.loads(path.read_text())["traceEvents"]
+    # An extra startup AllGather still leaves enough records after a mid-run loss.
+    report.write_trace(path, [e for e in events if e.get("ts") != 20400])
+    rows, _, source = report.read_rank(path.parent, 2, 3)
+    assert source is None and all(not group for _, _, group in rows)
 
 
 @pytest.mark.parametrize("case", ["baseline", "overlap"])
@@ -173,12 +224,13 @@ def test_100_pairs_then_one_timer_pair(monkeypatch, tmp_path, case):
     dist = torch.distributed
     dist.get_rank.return_value = 0
     dist.get_world_size.return_value = 8
-    plain_x, x = MagicMock(), MagicMock()
-    torch.full.side_effect = [plain_x, x]
+    ten, five, plain_x, x = MagicMock(), MagicMock(), MagicMock(), MagicMock()
+    torch.full.side_effect = [ten, five, plain_x, x]
     out = x.new_empty.return_value
-    out.view.return_value.__getitem__.return_value.contiguous.return_value.cpu.return_value.tolist.return_value = list(
-        range(8)
-    )
+    for received in (out, ten.new_empty.return_value, five.new_empty.return_value):
+        received.view.return_value.__getitem__.return_value.contiguous.return_value.cpu.return_value.tolist.return_value = list(
+            range(8)
+        )
     capture = MagicMock()
     capture.__enter__.return_value = capture
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
@@ -219,21 +271,30 @@ def test_100_pairs_then_one_timer_pair(monkeypatch, tmp_path, case):
     )
     assert calls == [(phase, i == 100) for i in range(101) for phase in ("forward", "backward")]
     assert result["timer_exact"] and result["measured_pairs"] == 100
-    assert dist.all_gather_into_tensor.call_count == (202 if case == "overlap" else 0)
+    assert result["extra_all_gather_input_mib"] == [10, 5]
+    assert result["all_gather_per_phase"] == (3 if case == "overlap" else 0)
+    assert dist.all_gather_into_tensor.call_count == (606 if case == "overlap" else 0)
     if case == "overlap":
         from unittest.mock import call
 
         mib = 1 << 20
         n = int(31.5 * mib) // 2
-        assert [c.args[0] for c in torch.full.call_args_list] == [(21 * mib // 2,), (105 * mib // 2,)]
+        assert [c.args[0] for c in torch.full.call_args_list] == [(size * mib // 2,) for size in (10, 5, 21, 105)]
+        ten.new_empty.assert_called_once_with((8 * 10 * mib // 2,))
+        five.new_empty.assert_called_once_with((8 * 5 * mib // 2,))
         plain_x.new_empty.assert_called_once_with((8 * 21 * mib // 2,))
         x.new_empty.assert_called_once_with((8 * 105 * mib // 2,))
         x.__getitem__.assert_called_once_with(slice(None, n))
         out.__getitem__.assert_called_once_with(slice(None, n * 8))
+        extras = [call(t.new_empty.return_value, t, async_op=True) for t in (ten, five)]
         assert dist.all_gather_into_tensor.call_args_list == [
-            call(plain_x.new_empty.return_value, plain_x, async_op=True)
+            call(plain_x.new_empty.return_value, plain_x, async_op=True),
+            *extras,
         ] * 200 + [
             call(out.__getitem__.return_value, x.__getitem__.return_value, async_op=True),
+            *extras,
             call(out, x, async_op=True),
+            *extras,
         ]
-        assert dist.all_gather_into_tensor.return_value.wait.call_count == 202
+        assert torch.npu.stream.call_args_list == [call(torch.npu.Stream.return_value)] * 202
+        assert dist.all_gather_into_tensor.return_value.wait.call_count == 606

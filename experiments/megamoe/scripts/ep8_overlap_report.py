@@ -89,23 +89,30 @@ def read_timeline(directory):
     return sorted(kernels), sorted(gathers)
 
 
-def pair_gathers(kernels, candidates):
+def pair_gathers(kernels, candidates, per_phase=1):
     # Plan preparation uses small HCCL all_gather_object calls. After setup
     # only the experiment issues HCCL gathers. Report collection uses Gloo.
-    if len(candidates) < len(kernels):
+    total = len(kernels) * per_phase
+    if len(candidates) < total:
         return None
-    chosen = candidates[-len(kernels) :]
-    if any(ag.start >= kernels[0][0].start for ag in candidates[: -len(kernels)]):
+    chosen = candidates[-total:]
+    if any(ag.start >= kernels[0][0].start for ag in candidates[:-total]):
         return None
-    for i, ag in enumerate(chosen):
-        if i and (ag.start < kernels[i - 1][0].end or ag.start < chosen[i - 1].end):
+    # A single communication stream issues all gathers in submission order.
+    if any(a.end > b.start for a, b in zip(chosen, chosen[1:])):
+        return None
+    groups = []
+    for i in range(len(kernels)):
+        group = chosen[i * per_phase : (i + 1) * per_phase]
+        if i and group[0].start < kernels[i - 1][0].end:
             return None
-        if i + 1 < len(kernels) and ag.end > kernels[i + 1][0].start:
+        if i + 1 < len(kernels) and group[-1].end > kernels[i + 1][0].start:
             return None
-    return chosen
+        groups.append(group)
+    return groups
 
 
-def read_rank(directory, loops, concurrent):
+def read_rank(directory, loops, per_phase):
     expected = list(KERNELS) * (loops + 1)
     kernels, csv_ag = read_csv_rows(directory, "op_summary*.csv")
     source = "op_summary"
@@ -121,45 +128,58 @@ def read_rank(directory, loops, concurrent):
             f"{directory}: expected {loops + 1} alternating forward/backward pairs, "
             f"found {len(kernels)} matching tasks in {source}. Check msprof exports and kernel names."
         )
-    ags, ag_source = [None] * len(kernels), None
-    if concurrent:
+    ags, ag_source = [()] * len(kernels), None
+    if per_phase:
         if timeline is None:
             timeline = read_timeline(directory)
         for label, candidates in (("Communication", timeline[1]), ("op_summary", csv_ag)):
-            paired = pair_gathers(kernels, candidates)
+            paired = pair_gathers(kernels, candidates, per_phase)
             if paired:
                 ags, ag_source = paired, label
                 break
         if not ag_source:
             print(
-                f"WARNING {directory}: cannot pair {len(kernels)} HCCL spans "
+                f"WARNING {directory}: cannot pair {len(kernels) * per_phase} HCCL spans "
                 f"(timeline={len(timeline[1])}, op_summary={len(csv_ag)}). Overlap is unknown."
             )
     return [(phase, mm, ag) for (mm, phase), ag in zip(kernels, ags, strict=True)], source, ag_source
 
 
-def metrics(mm, ag):
-    if ag is None:
+def metrics(mm, gathers):
+    if not gathers:
         return dict(ag_us=None, ag_lead_us=None, overlap_us=None)
-    overlap = max(0, min(mm.end, ag.end) - max(mm.start, ag.start))
-    return dict(ag_us=float(ag.duration), ag_lead_us=float(mm.start - ag.start), overlap_us=float(overlap))
+    # Disjoint device intervals. Do not count gaps as communication.
+    overlap = sum(max(0, min(mm.end, ag.end) - max(mm.start, ag.start)) for ag in gathers)
+    return dict(
+        ag_us=float(sum(ag.duration for ag in gathers)),
+        ag_lead_us=float(mm.start - gathers[0].start),
+        overlap_us=float(overlap),
+    )
 
 
-def tracks(rank, phase, index, mm, ag, origin, capture, ag_mib):
-    args = dict(rank=rank, phase=phase, iteration=index, timer=capture, **metrics(mm, ag))
-    args["ag_input_mib"] = ag_mib
-    for lane, name, task in (("00 MegaMoE", f"MegaMoE {phase}", mm), ("01 HCCL", f"AllGather {ag_mib} MiB", ag)):
-        if task:
-            yield dict(
-                ph="X",
-                pid=f"rank{rank}",
-                tid=lane,
-                cat="msprof",
-                name=name,
-                ts=float(task.start - origin),
-                dur=float(task.duration),
-                args=args,
-            )
+def tracks(rank, phase, index, mm, gathers, origin, capture, sizes):
+    def event(lane, name, task, **details):
+        return dict(
+            ph="X",
+            pid=f"rank{rank}",
+            tid=lane,
+            cat="msprof",
+            name=name,
+            ts=float(task.start - origin),
+            dur=float(task.duration),
+            args=dict(rank=rank, phase=phase, iteration=index, timer=capture, **details),
+        )
+
+    yield event("00 MegaMoE", f"MegaMoE {phase}", mm, ag_input_mib=sum(sizes) or None, **metrics(mm, gathers))
+    for i, ag in enumerate(gathers):
+        yield event(
+            "01 HCCL",
+            f"AllGather {sizes[i]} MiB",
+            ag,
+            ag_index=i + 1,
+            ag_input_mib=sizes[i],
+            **metrics(mm, [ag]),
+        )
 
 
 def write_trace(path, events):
@@ -177,7 +197,7 @@ def overlay(directory, phase, captures, loops, ag_mib):
             return json.loads(path.read_bytes())["traceEvents"]
 
         anchor = min(e["ts"] for e in trace("detail_") if e["args"]["event_family"] == "KERNEL_TIMING")
-        origin = min(mm.start, ag.start) if ag else mm.start
+        origin = min(mm.start, ag[0].start) if ag else mm.start
         offset = float(mm.start - origin) - anchor
         combined.extend(tracks(rank, phase, loops + 1, mm, ag, origin, True, ag_mib))
         for event in trace(""):
@@ -217,31 +237,36 @@ def summarize(rows, loops):
 
 def analyze_case(directory, loops, ranks):
     concurrent = directory.name == "overlap"
-    # Older captures used the performance size for both Timer phases.
-    measured_mib = ranks[0]["all_gather_input_mib"] if concurrent else None
-    timer_mib = ranks[0].get("timer_all_gather_input_mib", dict.fromkeys(KERNELS, measured_mib)) if concurrent else {}
+    measured, timer = [], dict.fromkeys(KERNELS, ())
+    if concurrent:
+        # Old runs have no extra gathers and may use the measured size throughout.
+        extra = ranks[0].get("extra_all_gather_input_mib", [])
+        measured = [ranks[0]["all_gather_input_mib"], *extra]
+        first = ranks[0].get("timer_all_gather_input_mib", dict.fromkeys(KERNELS, measured[0]))
+        timer = {p: [first[p], *extra] for p in KERNELS}
     captures = {p: [] for p in KERNELS}
     lanes = {p: [] for p in KERNELS}
     performance, samples = [], []
     for rank in range(RANKS):
-        tasks, source, ag_source = read_rank(directory / "msprof" / f"rank_{rank}", loops, concurrent)
-        origin = min(t.start for t in tasks[0][1:] if t is not None)
+        tasks, source, ag_source = read_rank(directory / "msprof" / f"rank_{rank}", loops, len(measured))
+        origin = min(t.start for t in (tasks[0][1], *tasks[0][2]))
         for phase in KERNELS:
             lanes[phase].append([])
         for i, (phase, mm, ag) in enumerate(tasks):
             step = i // 2 + 1
             capture = step > loops
-            ag_mib = timer_mib.get(phase) if capture else measured_mib
+            sizes = timer[phase] if capture else measured
             row = dict(
                 rank=rank,
                 phase=phase,
                 iteration=step,
                 timer=capture,
                 megamoe_us=float(mm.duration),
-                ag_input_mib=ag_mib,
+                ag_input_mib=sum(sizes) or None,
+                ag_count=len(sizes),
                 **metrics(mm, ag),
                 mm_start_us=str(mm.start),
-                ag_start_us=str(ag.start) if ag else None,
+                ag_start_us=str(ag[0].start) if ag else None,
                 mm_source=source,
                 ag_source=ag_source,
             )
@@ -250,7 +275,7 @@ def analyze_case(directory, loops, ranks):
             if capture:
                 captures[phase].append((rank, mm, ag))
             else:
-                performance.extend(tracks(rank, phase, step, mm, ag, origin, False, ag_mib))
+                performance.extend(tracks(rank, phase, step, mm, ag, origin, False, sizes))
     with (directory / "samples.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=samples[0])
         writer.writeheader()
@@ -263,11 +288,13 @@ def analyze_case(directory, loops, ranks):
     write_trace(directory / "traces" / "performance_trace.json", performance)
     result = {}
     for phase in KERNELS:
-        overlay(directory, phase, captures[phase], loops, timer_mib.get(phase))
+        overlay(directory, phase, captures[phase], loops, timer[phase])
         result[phase] = summarize(lanes[phase], loops)
         if concurrent:
-            result[phase]["ag_input_mib"] = measured_mib
-            result[phase]["timer_ag_input_mib"] = timer_mib[phase]
+            result[phase]["ag_input_mib"] = sum(measured)
+            result[phase]["ag_sizes_mib"] = measured
+            result[phase]["timer_ag_input_mib"] = sum(timer[phase])
+            result[phase]["timer_ag_sizes_mib"] = timer[phase]
             result[phase]["timer_overlap_us_by_rank"] = [metrics(mm, ag)["overlap_us"] for _, mm, ag in captures[phase]]
     return result
 
@@ -286,7 +313,11 @@ def analyze(root):
                 r["measured_pairs"] == loops
                 and r["timer_exact"]
                 and r["timer_pairs"] == 1
-                and r["all_gather_per_phase"] == int(case == "overlap")
+                and r["all_gather_per_phase"]
+                == (1 + len(r.get("extra_all_gather_input_mib", [])) if case == "overlap" else 0)
+                and r.get("extra_all_gather_input_mib", []) == rows[0].get("extra_all_gather_input_mib", [])
+                and r.get("all_gather_input_mib") == rows[0].get("all_gather_input_mib")
+                and r.get("timer_all_gather_input_mib") == rows[0].get("timer_all_gather_input_mib")
                 for r in rows
             )
         ):
@@ -308,12 +339,12 @@ def analyze(root):
             f"overlap observed in {hits}/{RANKS * loops} samples, {observed} paired"
         )
         print(
-            f"  Timer {concurrent['timer_ag_input_mib']} MiB overlap (us, rank 0-7): "
+            f"  Timer {concurrent['timer_ag_sizes_mib']} MiB overlap (us, rank 0-7): "
             f"{concurrent['timer_overlap_us_by_rank']}"
         )
         if observed:
             print(
-                f"  AllGather mean: {concurrent['ag_mean_us']:.2f} us, "
+                f"  AllGather {concurrent['ag_sizes_mib']} MiB total mean: {concurrent['ag_mean_us']:.2f} us, "
                 f"overlap mean: {concurrent['overlap_mean_us']:.2f} us"
             )
         if observed and not hits:

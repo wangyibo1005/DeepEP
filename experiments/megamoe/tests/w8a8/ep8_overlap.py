@@ -26,10 +26,10 @@ def wrap_launch(method, phase, *, rendezvous, submit, launches):
     def launch(*args, **kwargs):
         # Complete prior work, including framework quantization, BEFORE issuing HCCL.
         rendezvous()
-        work = submit(phase) if submit else None
+        works = submit(phase) if submit else ()
         result = method(*args, **kwargs)
         # Only join after the native launch. Never put a wait between AG and MegaMoE.
-        if work is not None:
+        for work in works:
             work.wait()
         launches.append(phase)
         return result
@@ -56,19 +56,22 @@ def run_experiment(args, op, dy, report_group, forward, backward):
     # Allocate the same buffers in both cases, including on the first measured call.
     stream = torch.npu.Stream()
     timer_mib = {"forward": INPUT_MIB * 1.5, "backward": INPUT_MIB * 5}
+    extra_mib = [10, 5]
 
     def allocate(mib):
         elements = int(mib * MIB) // 2
         x = torch.full((elements,), rank, dtype=torch.bfloat16, device=dy.device)
         return x, x.new_empty((elements * RANKS,))
 
-    buffers = dict.fromkeys(timer_mib, allocate(INPUT_MIB))
+    # Separate receive buffers for outstanding collectives. Reuse across phases
+    # only after finish_previous has synchronized the preceding launches.
+    extra = [allocate(size) for size in extra_mib]
+    buffers = dict.fromkeys(timer_mib, [allocate(INPUT_MIB), *extra])
     launches = []
 
     def submit(phase):
-        x, out = buffers[phase]
         with torch.npu.stream(stream):
-            return dist.all_gather_into_tensor(out, x, async_op=True)
+            return [dist.all_gather_into_tensor(out, x, async_op=True) for x, out in buffers[phase]]
 
     def rendezvous():
         finish_previous(report_group, args.kernel_gap_ms)
@@ -102,20 +105,23 @@ def run_experiment(args, op, dy, report_group, forward, backward):
         # The final measured pair is synchronized. Reuse one larger allocation
         # across the two Timer launches, which are separated by finish_previous.
         buffers.clear()
-        x, out = allocate(timer_mib["backward"])
-        n = int(timer_mib["forward"] * MIB) // 2
-        buffers["forward"] = (x[:n], out[: n * RANKS])
-        buffers["backward"] = (x, out)
+        largest = max(timer_mib.values())
+        x, out = allocate(largest)
+        for phase, size in timer_mib.items():
+            n = int(size * MIB) // 2
+            first = (x, out) if size == largest else (x[:n], out[: n * RANKS])
+            buffers[phase] = [first, *extra]
         with TimerCapture(op) as capture:
             timed = pair(True)
 
     if launches != ["forward", "backward"] * (args.loops + 1):
         raise RuntimeError("Unexpected native launch count/order")
     if concurrent:
-        # Check the final receive buffer outside the measured launches.
-        samples = out.view(RANKS, -1)[:, 0].contiguous().cpu().tolist()
-        if samples != list(range(RANKS)):
-            raise RuntimeError(f"Unexpected AllGather samples: {samples}")
+        # The two phases share storage. Check every final receive buffer.
+        for index, (_, received) in enumerate(buffers["backward"], 1):
+            samples = received.view(RANKS, -1)[:, 0].contiguous().cpu().tolist()
+            if samples != list(range(RANKS)):
+                raise RuntimeError(f"Unexpected AllGather {index} samples: {samples}")
     timer = args.output / "timer"
     capture.export(timer, parse=False)
     export_rank(timer, rank, include_wait=True, output_dir=args.output / "traces")
@@ -124,9 +130,10 @@ def run_experiment(args, op, dy, report_group, forward, backward):
         pair_sha256=plain,
         measured_pairs=args.loops,
         timer_pairs=1,
-        all_gather_per_phase=int(concurrent),
+        all_gather_per_phase=1 + len(extra_mib) if concurrent else 0,
         all_gather_input_mib=INPUT_MIB,
         timer_all_gather_input_mib=timer_mib,
+        extra_all_gather_input_mib=extra_mib,
     )
 
 
