@@ -1,5 +1,6 @@
 """Host-only checks for launch order, msprof pairing and merged Timer traces."""
 
+import argparse
 import csv
 import json
 from types import SimpleNamespace
@@ -301,25 +302,38 @@ def test_missing_middle_gather_rejects_shifted_groups(tmp_path):
 
 
 @pytest.mark.parametrize("case", ["baseline", "overlap"])
-def test_100_pairs_then_one_timer_pair(monkeypatch, tmp_path, case):
+@pytest.mark.parametrize("custom", [False, True])
+def test_100_pairs_then_one_timer_pair(monkeypatch, tmp_path, case, custom):
     from contextlib import nullcontext
     import sys
     from unittest.mock import MagicMock, call
 
-    from experiments.megamoe.tests.w8a8.ep8_overlap import run_experiment
+    from experiments.megamoe.tests.w8a8.ep8_overlap import add_ag_arguments, run_experiment
 
     torch = MagicMock()
     dist = torch.distributed
     dist.get_rank.return_value = 0
     dist.get_world_size.return_value = 8
-    ten, five, plain_x, x = MagicMock(), MagicMock(), MagicMock(), MagicMock()
-    fourth = MagicMock()
-    torch.full.side_effect = [ten, five, fourth, plain_x, x]
-    out = x.new_empty.return_value
-    for received in (out, ten.new_empty.return_value, five.new_empty.return_value, fourth.new_empty.return_value):
-        received.view.return_value.__getitem__.return_value.contiguous.return_value.cpu.return_value.tolist.return_value = list(
-            range(8)
-        )
+
+    class Buffer:
+        def __init__(self, elements, storage=None):
+            self.elements = elements
+            self.storage = storage or object()
+
+        def __getitem__(self, key):
+            assert key.start is None and 0 < key.stop <= self.elements
+            return Buffer(key.stop, self.storage)
+
+        def new_empty(self, shape):
+            return Buffer(shape[0])
+
+        def view(self, ranks, width):
+            assert (ranks, width) == (8, -1)
+            view = MagicMock()
+            view.__getitem__.return_value.contiguous.return_value.cpu.return_value.tolist.return_value = list(range(8))
+            return view
+
+    torch.full.side_effect = lambda shape, *a, **kw: Buffer(shape[0])
     capture = MagicMock()
     capture.__enter__.return_value = capture
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
@@ -349,7 +363,14 @@ def test_100_pairs_then_one_timer_pair(monkeypatch, tmp_path, case):
     op = SimpleNamespace(
         _plan=Plan(), _w8a8_backward_plan=Plan(), prepare=MagicMock(), _prepare_w8a8_backward=MagicMock()
     )
-    args = SimpleNamespace(ep8_overlap=case, loops=100, seq=4096, kernel_gap_ms=2, output=tmp_path)
+    parser = argparse.ArgumentParser()
+    add_ag_arguments(parser)
+    options = "--fwd-first-mib 34.5 --fwd-last-mib 3 --bwd-first-mib 18 --bwd-last-mib 7" if custom else ""
+    args = parser.parse_args(
+        options.split(),
+        namespace=SimpleNamespace(ep8_overlap=case, loops=100, seq=4096, kernel_gap_ms=2, output=tmp_path),
+    )
+
     result = run_experiment(
         args,
         op,
@@ -360,30 +381,41 @@ def test_100_pairs_then_one_timer_pair(monkeypatch, tmp_path, case):
     )
     assert calls == [(phase, i == 100) for i in range(101) for phase in ("forward", "backward")]
     assert result["timer_exact"] and result["measured_pairs"] == 100
-    assert result["extra_all_gather_input_mib"] == {"forward": [10, 5], "backward": [10, 5, 10]}
     assert result["all_gather_schedule"] == ("overlap" if case == "overlap" else "serial")
     assert result["all_gather_per_phase"] == {"forward": 3, "backward": 4}
-    assert dist.all_gather_into_tensor.call_count == 707
-
-    mib = 1 << 20
-    n = int(31.5 * mib) // 2
-    assert [c.args[0] for c in torch.full.call_args_list] == [(size * mib // 2,) for size in (10, 5, 10, 21, 105)]
-    ten.new_empty.assert_called_once_with((8 * 10 * mib // 2,))
-    fourth.new_empty.assert_called_once_with((8 * 10 * mib // 2,))
-    five.new_empty.assert_called_once_with((8 * 5 * mib // 2,))
-    plain_x.new_empty.assert_called_once_with((8 * 21 * mib // 2,))
-    x.new_empty.assert_called_once_with((8 * 105 * mib // 2,))
-    x.__getitem__.assert_called_once_with(slice(None, n))
-    out.__getitem__.assert_called_once_with(slice(None, n * 8))
-    extras = [call(t.new_empty.return_value, t, async_op=True) for t in (ten, five)]
-    plain = [call(plain_x.new_empty.return_value, plain_x, async_op=True), *extras]
-    last = call(fourth.new_empty.return_value, fourth, async_op=True)
-    assert dist.all_gather_into_tensor.call_args_list == [*plain, *plain, last] * 100 + [
-        call(out.__getitem__.return_value, x.__getitem__.return_value, async_op=True),
-        *extras,
-        call(out, x, async_op=True),
-        *extras,
-        last,
-    ]
+    fwd = [34.5, 10, 3] if custom else [21, 10, 5]
+    bwd = [18, 10, 5, 7] if custom else [21, 10, 5, 10]
+    timer = fwd + bwd if custom else [31.5, 10, 5, 105, 10, 5, 10]
+    assert result["all_gather_input_mib"] == {"forward": fwd[0], "backward": bwd[0]}
+    assert result["timer_all_gather_input_mib"] == {"forward": timer[0], "backward": timer[3]}
+    assert result["extra_all_gather_input_mib"] == {"forward": fwd[1:], "backward": bwd[1:]}
+    actual = dist.all_gather_into_tensor.call_args_list
+    for c, size in zip(actual, (fwd + bwd) * 100 + timer, strict=True):
+        out, x = c.args
+        assert c.kwargs == {"async_op": True}
+        assert x.elements * 2 == size * (1 << 20)
+        assert out.elements == 8 * x.elements
+    for i in range(0, len(actual), 7):
+        for group in (actual[i : i + 3], actual[i + 3 : i + 7]):
+            assert len({c.args[0].storage for c in group}) == len(group)
     assert torch.npu.stream.call_args_list == [call(torch.npu.Stream.return_value)] * 202
     assert dist.all_gather_into_tensor.return_value.wait.call_count == 707
+
+
+def test_custom_sizes_in_both_traces(tmp_path):
+    make_run(tmp_path, 1, multi=True, serial=True, fourth=True)
+    for case in report.CASES:
+        path = tmp_path / case / "report.json"
+        data = json.loads(path.read_text())
+        for row in data["ranks"]:
+            row["all_gather_input_mib"] = row["timer_all_gather_input_mib"] = {"forward": 34.5, "backward": 18}
+            row["extra_all_gather_input_mib"] = {"forward": [10, 3], "backward": [10, 5, 7]}
+        path.write_text(json.dumps(data))
+    report.analyze(tmp_path)
+    result = json.loads((tmp_path / "comparison.json").read_text())
+    for case in report.CASES:
+        for phase, sizes in (("forward", [34.5, 10, 3]), ("backward", [18, 10, 5, 7])):
+            assert result[case][phase]["ag_sizes_mib"] == sizes
+            path = tmp_path / case / "traces" / f"all_rank_{phase}_trace.json"
+            events = json.loads(path.read_text())["traceEvents"]
+            assert [e["args"]["ag_input_mib"] for e in events if e["tid"] == "01 HCCL"] == sizes * 8

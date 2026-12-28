@@ -10,6 +10,45 @@ bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --overlap
 
 第一条实验命令只测每组 3 轮，适合先检查本机 msprof 的导出格式及实际重叠。第二条默认每组 100 轮。每次启动都新建一个结果目录，在终端打印 `Output`。无需再在脚本外套一次 msprof。
 
+## 调整首尾 AllGather
+
+在 `--overlap` 和可选轮数之后填写下面的参数。大小单位是每卡 BF16 输入 MiB，可以填正小数。每项可单独设置，同时作用于串行组、并行组、性能轮和打点轮。只有省略的参数才使用下表的默认值。
+
+| 参数 | 位置 | 性能轮默认值 | 打点轮默认值 |
+| --- | --- | ---: | ---: |
+| `--fwd-first-mib` | Forward 第 1 次 | 21 | 31.5 |
+| `--fwd-last-mib` | Forward 第 3 次 | 5 | 5 |
+| `--bwd-first-mib` | Backward 第 1 次 | 21 | 105 |
+| `--bwd-last-mib` | Backward 第 4 次 | 10 | 10 |
+
+例如下面两条命令分别预览参数和实际采集。预览不需要 NPU 或 msprof。两组的性能轮和打点轮均使用前向 32 → 10 → 8 MiB、反向 96 → 10 → 5 → 12 MiB。显式指定的第一次通信大小不会再乘 1.5 或 5。要做 100 轮性能测试，将 `--overlap 1` 改成 `--overlap 100`。
+
+```bash
+script=experiments/megamoe/scripts/run_w8a8_ep8_trace.sh
+sizes=(--fwd-first-mib 32 --fwd-last-mib 8 --bwd-first-mib 96 --bwd-last-mib 12)
+bash "$script" --dry-run --overlap 1 "${sizes[@]}"
+bash "$script" --overlap 1 "${sizes[@]}"
+```
+
+## 传回四张打点图
+
+采集完成后在 A5 上运行以下命令。脚本默认选择仓库 `results/` 下最近修改的双流实验目录。也可将本次输出的 `Output` 路径作为唯一参数传入，指定某次实验。
+
+```bash
+bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh
+# 指定某一批时改用下面的命令，并替换目录名
+bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh results/w8a8-ep8-XXXXXXXX
+```
+
+脚本检查两组 `traces/all_rank_{forward,backward}_trace.json` 都存在且非空，然后通过一次 `scp` 传到 `root@10.83.40.120:/home/wyb00939310/`。使用机器现有的 SSH 认证。只发送下面四个文件，保留本地原文件名。不同实验用目录名区分，重复发送同一批会更新同名文件。
+
+```text
+w8a8-ep8-XXXXXXXX_baseline_forward.json
+w8a8-ep8-XXXXXXXX_baseline_backward.json
+w8a8-ep8-XXXXXXXX_overlap_forward.json
+w8a8-ep8-XXXXXXXX_overlap_backward.json
+```
+
 ## 每组的调用顺序
 
 两组都在同一条独立通信流上提交 AllGather，Forward 前依次提交 3 次，Backward 前依次提交 4 次。每次调用 `dist.all_gather_into_tensor(..., async_op=True)`。每组每卡每轮共提交 7 次实验用 AllGather，默认每组每卡共 707 次。两组的每卡 BF16 输入量相同。
@@ -22,9 +61,9 @@ bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --overlap
 - `baseline` 串行执行。计算流先对本阶段的通信逐个调用 `work.wait()`，本阶段最后一次通信结束后才能执行 MegaMoE。脚本逐卡检查性能轮和打点轮的设备时间。如果本阶段最后一次通信结束晚于 MegaMoE 启动，报告会指出阶段、卡号和轮次。
 - `overlap` 保持原来的下发顺序。先提交本阶段全部通信，随即下发 MegaMoE，再逐个调用 `work.wait()`。实际重叠程度以设备时间为准。
 
-只想看打点图时可以用 `--overlap 1`。指定 N 轮性能测试时，额外的第 N+1 轮只放大每个阶段的第一次通信。脚本用 msprof 采集实际起止时间。在两组前反向核内图的 `01 HCCL` 轨道上，点击各通信方块可查看 `ag_index`、每卡输入量、实测耗时与重叠时间。Backward 的两次 10 MiB 通信分别对应 `ag_index=2` 和 `ag_index=4`。
+只想看打点图时可以用 `--overlap 1`。指定 N 轮性能测试时，第 N+1 轮额外采集核内打点。脚本用 msprof 采集实际起止时间。在两组前反向核内图的 `01 HCCL` 轨道上，点击各通信方块可查看 `ag_index`、每卡输入量、实测耗时与重叠时间。Backward 默认的两次 10 MiB 通信分别对应 `ag_index=2` 和 `ag_index=4`。
 
-在 `experiments/megamoe/tests/w8a8/ep8_overlap.py` 中，`timer_mib` 控制打点轮各阶段第一次通信的大小，`extra_mib = [10, 5]` 控制前反向共有的两次追加通信，`backward_extra_mib = [10]` 控制仅在反向末尾追加的通信。每次通信使用独立的预分配缓冲区，前反向之间同步后复用。按默认设置，每卡通信输入和输出缓冲区合计在性能轮占 414 MiB，在打点轮占 1170 MiB。两组使用相同的缓冲区配置。
+同阶段各次通信使用独立的预分配缓冲区，前反向之间同步后复用。按默认设置，每卡通信输入和输出缓冲区合计在性能轮占 414 MiB，在打点轮占 1170 MiB。两组使用相同的缓冲区配置。
 
 下发点位于框架准备完成后的原生算子入口，跟随当前训练脚本的 device barrier 配置。两组都在每个阶段前完成上一阶段的设备同步、默认 2 ms 间隔和 Gloo 对齐。输入及权重种子、EP8 均衡路由和算子参数保持一致。
 

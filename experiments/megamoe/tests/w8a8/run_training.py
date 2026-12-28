@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 def arguments():
     from experiments.megamoe.tests.training_kernel_benchmark import parse_training_args
+    from experiments.megamoe.tests.w8a8.ep8_overlap import add_ag_arguments
 
     parser = argparse.ArgumentParser(description=__doc__)
     for field, default in (
@@ -97,6 +98,7 @@ def arguments():
     parser.add_argument("--timer", action="store_true")
     parser.add_argument("--ep8-overlap", choices=("baseline", "overlap"),
                         help="Run the external msprof experiment with one extra Timer pair")
+    add_ag_arguments(parser)
     parser.add_argument("--reverse-check", action="store_true", help="Bitwise-check three distinct microbatches in reverse backward order")
     parser.add_argument(
         "--microbatches",
@@ -106,6 +108,10 @@ def arguments():
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parse_training_args(parser)
+    if not args.ep8_overlap and any(v is not None for v in (
+        args.fwd_first_mib, args.fwd_last_mib, args.bwd_first_mib, args.bwd_last_mib
+    )):
+        parser.error("AllGather sizes require --ep8-overlap")
     if args.ep8_overlap and (
         args.skip != "precision" or args.kernel_benchmark != "device" or not args.timer or args.warmup
     ):

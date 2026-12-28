@@ -279,9 +279,9 @@ def analyze_case(directory, loops, ranks):
     if has_ag:
         # Old runs have no extra gathers and may use the measured size throughout.
         extra = by_phase(ranks[0].get("extra_all_gather_input_mib", []))
-        first = ranks[0]["all_gather_input_mib"]
+        first = by_phase(ranks[0]["all_gather_input_mib"])
         timer_first = by_phase(ranks[0].get("timer_all_gather_input_mib", first))
-        measured = {p: [first, *extra[p]] for p in KERNELS}
+        measured = {p: [first[p], *extra[p]] for p in KERNELS}
         timer = {p: [timer_first[p], *extra[p]] for p in KERNELS}
     captures = {p: [] for p in KERNELS}
     lanes = {p: [] for p in KERNELS}

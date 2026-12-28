@@ -1,12 +1,50 @@
 """One msprof process per local rank and a two-stream W8A8 experiment."""
 
+import argparse
 from contextlib import ExitStack
+import math
 import os
 from pathlib import Path
 import shlex
 import subprocess
 import sys
 from unittest.mock import patch
+
+
+def _mib(value):
+    size = float(value)
+    if not math.isfinite(size) or size < 2 / (1 << 20):
+        raise argparse.ArgumentTypeError("expected positive MiB containing at least one BF16 element")
+    return int(size) if size.is_integer() else size
+
+
+def add_ag_arguments(parser):
+    for phase in ("fwd", "bwd"):
+        for position in ("first", "last"):
+            parser.add_argument(
+                f"--{phase}-{position}-mib",
+                type=_mib,
+                metavar="MiB",
+                help="Per-rank AllGather input, applied to both performance and Timer rounds",
+            )
+
+
+def ag_sizes(args):
+    from experiments.bench_all_gather import INPUT_MIB
+
+    # An explicit first size supersedes the historical Timer-only multiplier.
+    measured = {"forward": args.fwd_first_mib or INPUT_MIB, "backward": args.bwd_first_mib or INPUT_MIB}
+    timer = {"forward": args.fwd_first_mib or INPUT_MIB * 1.5, "backward": args.bwd_first_mib or INPUT_MIB * 5}
+    extra = {"forward": [10, args.fwd_last_mib or 5], "backward": [10, 5, args.bwd_last_mib or 10]}
+    return measured, timer, extra
+
+
+def preview_ag():
+    parser = argparse.ArgumentParser(prog="run_w8a8_ep8_trace.sh --overlap [ROUNDS]", allow_abbrev=False)
+    add_ag_arguments(parser)
+    measured, timer, extra = ag_sizes(parser.parse_args())
+    for label, sizes in (("Performance", measured), ("Timer", timer)):
+        print(f"{label} AllGather (MiB/rank):", {p: [sizes[p], *extra[p]] for p in sizes})
 
 
 def profile_rank(output, application):
@@ -50,7 +88,7 @@ def run_experiment(args, op, dy, report_group, forward, backward):
 
     from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
     from deep_ep_experimental.megamoe.timer.bf16.trace_parser import export_rank
-    from experiments.bench_all_gather import INPUT_MIB, MIB, RANKS
+    from experiments.bench_all_gather import MIB, RANKS
     from experiments.megamoe.tests.training_kernel_benchmark import device_entry, finish_previous
     from experiments.megamoe.tests.w8a8.dispatch_rebuild import digest
 
@@ -62,9 +100,7 @@ def run_experiment(args, op, dy, report_group, forward, backward):
     op._prepare_w8a8_backward(dy)
     # Allocate the same buffers in both cases, including on the first measured call.
     stream = torch.npu.Stream()
-    timer_mib = {"forward": INPUT_MIB * 1.5, "backward": INPUT_MIB * 5}
-    extra_mib = [10, 5]
-    backward_extra_mib = [10]
+    measured_mib, timer_mib, extra_mib = ag_sizes(args)
 
     def allocate(mib):
         elements = int(mib * MIB) // 2
@@ -73,21 +109,28 @@ def run_experiment(args, op, dy, report_group, forward, backward):
 
     # Separate receive buffers for outstanding collectives. Reuse across phases
     # only after finish_previous has synchronized the preceding launches.
-    shared = [allocate(size) for size in extra_mib]
-    backward_only = [allocate(size) for size in backward_extra_mib]
-    extra = {"forward": shared, "backward": shared + backward_only}
-
-    def prepare_buffers(sizes):
+    def allocate_views(sizes):
         largest = max(sizes.values())
         x, out = allocate(largest)
         result = {}
         for phase, size in sizes.items():
             n = int(size * MIB) // 2
-            first = (x, out) if size == largest else (x[:n], out[: n * RANKS])
-            result[phase] = [first, *extra[phase]]
+            result[phase] = (x, out) if size == largest else (x[:n], out[: n * RANKS])
         return result
 
-    buffers = prepare_buffers(dict.fromkeys(timer_mib, INPUT_MIB))
+    # Share storage by slot, not by size. For example, slot 3 is the configurable
+    # forward tail but a fixed 5 MiB in backward.
+    extra = {phase: [] for phase in extra_mib}
+    for slot in range(max(map(len, extra_mib.values()))):
+        views = allocate_views({p: sizes[slot] for p, sizes in extra_mib.items() if slot < len(sizes)})
+        for phase, pair in views.items():
+            extra[phase].append(pair)
+
+    def prepare_buffers(sizes):
+        first = allocate_views(sizes)
+        return {phase: [pair, *extra[phase]] for phase, pair in first.items()}
+
+    buffers = prepare_buffers(measured_mib)
     launches = []
 
     def submit(phase):
@@ -148,9 +191,9 @@ def run_experiment(args, op, dy, report_group, forward, backward):
         timer_pairs=1,
         all_gather_schedule="overlap" if concurrent else "serial",
         all_gather_per_phase={phase: len(pairs) for phase, pairs in buffers.items()},
-        all_gather_input_mib=INPUT_MIB,
+        all_gather_input_mib=measured_mib,
         timer_all_gather_input_mib=timer_mib,
-        extra_all_gather_input_mib={"forward": extra_mib, "backward": [*extra_mib, *backward_extra_mib]},
+        extra_all_gather_input_mib=extra_mib,
     )
 
 
