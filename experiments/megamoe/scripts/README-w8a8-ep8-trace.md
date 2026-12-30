@@ -101,11 +101,15 @@ ls -lh "$OUT"/traces/all_rank_{forward,backward}_trace.json
 
 在 Perfetto 中搜索 `AIV_AG_PUT_S`、`AIV_AG_RETIRE`、`AIV_BW_AG_MIDDLE` 和 `AIV_BW_AG_TAIL`。脚本检查 8 卡路由行数、分片计数与接收数据，以及两份时间线的 rank 覆盖。单次采集不做独立精度对照，不能据此判断性能损失。
 
-需要把两份合并 JSON 传回 `root@10.83.40.120:/home/wyb00939310/` 时，单独执行以下命令。省略目录将选择最近带有 `traces/` 的 EP8 输出目录。
+运行下面的命令，只将前向、反向两份合并 trace 和记录各卡发送片数的 `report.json` 传到 `root@10.83.40.120:/home/wyb00939310/`。默认选择最近带有 `traces/` 的 EP8 目录，也可指定本次运行的输出目录。
 
 ```bash
+bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh
+# 指定某次运行时改用下面这条
 bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh "$OUT"
 ```
+
+目标文件以运行目录名为前缀，分别以 `_forward.json`、`_backward.json`、`_report.json` 结尾。报告的 `ranks` 数组里有每卡的 `forward_tile_counts` 和 `backward_tile_counts`。任一文件缺失或为空时，脚本会在连接前退出。若最近一次只做了离线导出，请指定原始运行目录。
 
 ### 查看前向 V 核的工作
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Copy the forward and backward Timer traces from one run in a single scp call.
+# Copy one run's merged forward/backward traces and tile report in a single scp call.
 set -euo pipefail
 dest=root@10.83.40.120:/home/wyb00939310/
 if [[ $# -gt 1 || ${1:-} == --help || ${1:-} == -h ]]; then
     echo "Usage: bash $0 [results/w8a8-ep8-XXXXXXXX]"
-    echo "Default: latest EP8 trace run. Destination: $dest"
+    echo "Copy the two merged traces and report.json from the latest or specified EP8 run to $dest"
     if [[ $# -gt 1 ]]; then exit 2; fi
     exit 0
 fi
@@ -26,12 +26,14 @@ echo "Source: $out"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/ep8-traces-XXXXXXXX")
 trap 'rm -f "$stage"/*.json; rmdir "$stage"' EXIT
 files=()
-for phase in forward backward; do
-    src="$out/traces/all_rank_${phase}_trace.json"
+stage_ep8_json() {
+    local src="$out/$1" file="$stage/${out##*/}_$2.json"
     [[ -f $src && -s $src ]] || { echo "Missing or empty: $src" >&2; exit 1; }
-    file="$stage/${out##*/}_${phase}.json"
     ln -s "$src" "$file"
     files+=("$file")
-done
+}
+stage_ep8_json traces/all_rank_forward_trace.json forward
+stage_ep8_json traces/all_rank_backward_trace.json backward
+stage_ep8_json report.json report
 scp "${files[@]}" "$dest"
-echo "Copied both traces to $dest"
+echo "Copied both traces and the tile report to $dest"

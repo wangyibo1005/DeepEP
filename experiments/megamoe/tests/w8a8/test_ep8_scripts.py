@@ -49,7 +49,7 @@ def test_reject_invalid_or_retired_options(args):
     assert preview(*args).returncode != 0
 
 
-def test_scp_two_distinct_files(tmp_path):
+def test_scp_only_two_traces_and_matching_tile_report(tmp_path):
     script = tmp_path / "experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh"
     script.parent.mkdir(parents=True)
     shutil.copyfile(SCRIPTS / script.name, script)
@@ -58,8 +58,9 @@ def test_scp_two_distinct_files(tmp_path):
     mock = tmp_path / "scp"
     mock.write_text("""#!/usr/bin/env bash
 set -eu
-[[ $# == 3 && $3 == root@10.83.40.120:/home/wyb00939310/ ]]
-cp -L "$1" "$2" "$DEST/"
+echo called >> "$DEST/../calls"
+[[ $# == 4 && $4 == root@10.83.40.120:/home/wyb00939310/ ]]
+cp -L "$1" "$2" "$3" "$DEST/"
 """)
     mock.chmod(0o755)
     env = {**os.environ, "PATH": f"{tmp_path}:/usr/bin:/bin", "DEST": str(dest)}
@@ -67,11 +68,17 @@ cp -L "$1" "$2" "$DEST/"
     def run(*args):
         return subprocess.run(["bash", str(script), *args], env=env, cwd=tmp_path, capture_output=True)
 
+    def report(name):
+        return json.dumps(dict(run=name, ranks=[dict(rank=0, forward_tile_counts=[1, 2, 0, 0, 0],
+                                                    backward_tile_counts=[3, 4])]))
+
     for name in ("old", "new"):
         folder = tmp_path / f"results/w8a8-ep8-{name}"
         traces = folder / "traces"
         traces.mkdir(parents=True)
         (traces / "performance_trace.json").write_text("not requested")
+        (folder / "report.json").write_text(report(name))
+        (folder / "extra.json").write_text("not requested")
         for phase in ("forward", "backward"):
             (traces / f"all_rank_{phase}_trace.json").write_text(f"{name} {phase}")
         if name == "old":
@@ -79,13 +86,21 @@ cp -L "$1" "$2" "$DEST/"
 
     assert run().returncode == 0
     assert {p.name: p.read_text() for p in dest.iterdir()} == {
-        f"w8a8-ep8-new_{p}.json": f"new {p}" for p in ("forward", "backward")
+        "w8a8-ep8-new_forward.json": "new forward",
+        "w8a8-ep8-new_backward.json": "new backward",
+        "w8a8-ep8-new_report.json": report("new"),
     }
+    (folder / "report.json").unlink()
+    assert run().returncode != 0
+    (folder / "report.json").write_text("")
+    assert run().returncode != 0
+    (folder / "report.json").write_text(report("new"))
     (folder / "traces/all_rank_backward_trace.json").write_text("")
     assert run().returncode != 0
-    assert len(list(dest.iterdir())) == 2
+    assert (tmp_path / "calls").read_text().splitlines() == ["called"]
     assert run("results/w8a8-ep8-old").returncode == 0
-    assert len(list(dest.iterdir())) == 4
+    assert (dest / "w8a8-ep8-old_report.json").read_text() == report("old")
+    assert len(list(dest.iterdir())) == 6
 
 
 def test_single_launch_and_real_timer_export(timer_fixture, tmp_path):  # noqa: F811
