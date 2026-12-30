@@ -314,6 +314,9 @@ private:
     __aicore__ inline void WaitReplayRows(uint32_t expert, uint32_t group, uint32_t count);
     uint32_t sourceReady_[4]{};
     __aicore__ inline void Copy(uint64_t dst, uint64_t src, uint64_t bytes);
+    uint32_t agMiddle_ = 0, agTail_ = 0;
+    __aicore__ DEEPEP_W8A8_STAGE inline void ReplayGroup(uint32_t first);
+    __aicore__ DEEPEP_W8A8_STAGE inline void TryAgTiles(uint32_t section, uint32_t e, uint32_t worker, uint32_t value);
     __aicore__ inline void Zero(uint64_t dst, uint64_t bytes);
     template <bool WaitForVector = true>
     __aicore__ inline void LoadBFMatrix(LocalTensor<bfloat16_t> dst, uint64_t src, uint32_t rows, uint32_t columns,

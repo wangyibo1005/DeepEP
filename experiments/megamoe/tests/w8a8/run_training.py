@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 def arguments():
     from experiments.megamoe.tests.training_kernel_benchmark import parse_training_args
-    from experiments.megamoe.tests.w8a8.ep8_overlap import add_ag_arguments
+    from experiments.megamoe.tests.w8a8.forward_ag import parse_sites
 
     parser = argparse.ArgumentParser(description=__doc__)
     for field, default in (
@@ -96,9 +96,11 @@ def arguments():
     parser.add_argument("--topk-weight-values", choices=("bf16-rounded", "full"))
     parser.add_argument("--skip", choices=("precision", "performance"))
     parser.add_argument("--timer", action="store_true")
-    parser.add_argument("--ep8-overlap", choices=("baseline", "overlap"),
-                        help="Run the external msprof experiment with one extra Timer pair")
-    add_ag_arguments(parser)
+    parser.add_argument("--trace-once", action="store_true", help="Capture one fused EP8 forward and backward")
+    parser.add_argument("--forward-ag", type=parse_sites, default=0)
+    parser.add_argument("--forward-ag-limit", type=int, default=7)
+    parser.add_argument("--backward-ag", choices=("off", "middle", "tail", "both"), default="off")
+    parser.add_argument("--backward-ag-limit", type=int, default=64)
     parser.add_argument("--reverse-check", action="store_true", help="Bitwise-check three distinct microbatches in reverse backward order")
     parser.add_argument(
         "--microbatches",
@@ -108,14 +110,18 @@ def arguments():
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parse_training_args(parser)
-    if not args.ep8_overlap and any(v is not None for v in (
-        args.fwd_first_mib, args.fwd_last_mib, args.bwd_first_mib, args.bwd_last_mib
-    )):
-        parser.error("AllGather sizes require --ep8-overlap")
-    if args.ep8_overlap and (
-        args.skip != "precision" or args.kernel_benchmark != "device" or not args.timer or args.warmup
+    if not 1 <= args.forward_ag_limit <= 28 or not 1 <= args.backward_ag_limit <= 64:
+        parser.error("Expected forward AG limit in 1..28 and backward AG limit in 1..64")
+    if (args.forward_ag or args.backward_ag != "off") and not args.trace_once:
+        parser.error("In-kernel EP8 tile transfers require --trace-once")
+    if args.trace_once and (
+        not args.timer or args.skip != "precision" or args.kernel_benchmark or args.microbatches
+        or args.loops != 1 or args.warmup or args.framework_rebuild or args.save_dispatched_x
+        or args.dispatch_bf16 or args.forward_combine == "mte" or args.save_gmm1_output == "none"
+        or args.shared_expert != "fused" or args.shared_backward != "fused" or args.shared_precision != "mxfp8"
+        or args.routing_mode != "balanced" or (args.seq, args.hidden, args.topk, args.expert_per_rank) != (4096, 3584, 8, 8)
     ):
-        parser.error("Use run_w8a8_ep8_trace.sh --overlap for the EP8 msprof experiment")
+        parser.error("Use run_w8a8_ep8_trace.sh for a single fused EP8 training trace")
     if getattr(args, "zero_routed_w2", False):
         if args.skip != "performance" or args.timer or args.shared_expert == "off":
             parser.error("--zero-routed-w2 requires --skip performance, a shared expert and no --timer")
@@ -133,7 +139,7 @@ def arguments():
         parser.error("Use an operator-managed shared forward or backward to test shared MXFP8 saving")
     if args.kernel_benchmark and args.microbatches:
         parser.error("--kernel-benchmark uses one independent forward/backward pair")
-    if args.timer and not args.microbatches and not args.kernel_benchmark:
+    if args.timer and not args.trace_once and not args.microbatches and not args.kernel_benchmark:
         args.microbatches = 3
     if args.check_row_major_routed and (args.skip == "precision" or args.weight_quant != "2d"):
         parser.error("--check-row-major-routed requires precision validation and 2D weight quantization")
@@ -249,9 +255,11 @@ def regression_routes(inputs, args, world):
         local.remainder_(7)
     elif args.routing_mode == 'rank-balanced-tails':
         counts = [0, 1, 31, 32, 63, 64, 127, rows - 318]
-        if counts[-1] < 0: raise ValueError('Tail routing requires at least318 global tokens')
+        if counts[-1] < 0:
+            raise ValueError("Tail routing requires at least 318 global tokens")
         values = torch.repeat_interleave(torch.arange(8), torch.tensor(counts))
-        for peer in range(world): local[:, peer] = values[torch.randperm(rows, generator=generator)]
+        for peer in range(world):
+            local[:, peer] = values[torch.randperm(rows, generator=generator)]
     ids = local + torch.arange(world)[None, :] * args.expert_per_rank
     order = torch.rand((rows, world), generator=generator).argsort(1)
     ids = ids.gather(1, order).to(torch.int32)
@@ -289,9 +297,19 @@ def main():
     from experiments.megamoe.tests.w8a8.block_weights import BlockWeights
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
-    dist.init_process_group("hccl")
-    group = dist.group.WORLD
-    report_group = dist.new_group(backend="gloo")
+    tile_options = {}
+    if args.trace_once:
+        from deep_ep_experimental.megamoe import StoreGroup
+
+        group = StoreGroup.from_env(timeout=args.runtime_timeout)
+        tile_options = dict(
+            forward_ag_sites=args.forward_ag, forward_ag_limit=args.forward_ag_limit,
+            backward_ag=args.backward_ag, backward_ag_limit=args.backward_ag_limit,
+        )
+    else:
+        dist.init_process_group("hccl")
+        group = dist.group.WORLD
+        report_group = dist.new_group(backend="gloo")
     rank, world = group.rank(), group.size()
     args.output.mkdir(exist_ok=True, parents=True)
     args.inference = False
@@ -302,13 +320,15 @@ def main():
     try:
         regression_routing = args.routing_mode.startswith('rank-balanced-')
         routing_mode = args.routing_mode
-        if regression_routing: args.routing_mode = 'balanced'
+        if regression_routing:
+            args.routing_mode = "balanced"
         inputs = make_inputs(args, rank, world, global_tokens=precision)
         if getattr(args, "zero_routed_w2", False):
             inputs["w2"].zero_()
         args.routing_mode = routing_mode
         if regression_routing:
-            if not precision: raise ValueError('Rank-balanced regression requires precision mode')
+            if not precision:
+                raise ValueError("Rank-balanced regression requires precision mode")
             regression_routes(inputs, args, world)
         selection = slice(rank * args.seq, (rank + 1) * args.seq) if precision else slice(None)
         x, ids, p, dy = (inputs[name][selection].npu() for name in ("x", "ids", "p", "dy"))
@@ -326,9 +346,10 @@ def main():
             tensor.requires_grad_()
         shared_blocks = None
         reference_weight_quant = weight_quantizer(args.weight_quant)
-        start = torch.npu.Event(enable_timing=True)
-        end = torch.npu.Event(enable_timing=True)
-        start.record()
+        if not args.trace_once:
+            start = torch.npu.Event(enable_timing=True)
+            end = torch.npu.Event(enable_timing=True)
+            start.record()
         prepared_weights = prepare_w8a8_weights(w1, w2, weight_quant=args.weight_quant)
         if args.weight_quant == "2d":
             if shared_weights and args.shared_precision == "mxfp8":
@@ -345,9 +366,10 @@ def main():
             if hasattr(_w8a8, "_shared_weight_operand"):
                 weight_hooks.enter_context(patch.object(_w8a8, "_shared_weight_operand", _w8a8._shared_operand))
 
-        end.record()
-        end.synchronize()
-        prepare_ms = start.elapsed_time(end)
+        if not args.trace_once:
+            end.record()
+            end.synchronize()
+            prepare_ms = start.elapsed_time(end)
 
         external_forward = args.shared_expert == "separate" and args.shared_backward == "fused"
         operator_shared = args.shared_expert == "fused" or external_forward
@@ -375,6 +397,7 @@ def main():
             backward_dispatch=args.backward_dispatch,
             backward_combine=args.backward_combine,
             backward_dispatch_qp_weights=args.backward_dispatch_qp_weights,
+            **tile_options,
         )
         op.x, op.topk_idx, op.topk_weights = x, ids, p
         if args.framework_rebuild:
@@ -391,7 +414,7 @@ def main():
             gate, up = clip_shared_inputs(gate, up, limit)
             return torch_npu.npu_swiglu(torch.cat((gate, up), dim=-1), dim=-1)
 
-        shared_stream = torch.npu.Stream() if shared_weights else None
+        shared_stream = torch.npu.Stream() if shared_weights and not args.trace_once else None
         if external_forward:
             from deep_ep_experimental.megamoe._w8a8 import enqueue_shared_forward
 
@@ -419,6 +442,9 @@ def main():
 
             op.shared_backward = framework_backward
         op.prepare(args.seq)
+        if args.trace_once:
+            # Prepare the symmetric receive windows on all ranks before the first send.
+            op._prepare_w8a8_backward(dy)
 
         grad_dtype = torch.float32 if args.weight_grad_dtype == "fp32" else torch.bfloat16
         fused_shared = operator_shared and args.shared_backward == "fused"
@@ -574,6 +600,12 @@ def main():
             if with_counts:
                 result["counts"] = counts
             return result
+
+        if args.trace_once:
+            from experiments.megamoe.tests.w8a8.tile_ag import trace_once
+
+            trace_once(args, op, group, step)
+            return
 
         report = {
             "rank": rank,
@@ -758,7 +790,8 @@ def main():
                         case['p'] = inputs['p'].roll(1, 1)
                         case['dy'] = inputs['dy'].roll(5, 0)
                     x, p, dy = (case[name][selection].npu().detach() for name in ('x', 'p', 'dy'))
-                    x.requires_grad_(); p.requires_grad_()
+                    x.requires_grad_()
+                    p.requires_grad_()
                     leaves = (x, p, *active_routed, *shared_weights)
                     op.x, op.topk_weights = x, p
                     expected = reference if microbatch == 0 else make_reference(case, x, dy)
@@ -792,17 +825,13 @@ def main():
 
             if args.skip != "performance" or args.timer:
                 report["kernel_gap_ms"] = args.kernel_gap_ms
-            if args.ep8_overlap:
-                from experiments.megamoe.tests.w8a8.ep8_overlap import run_experiment
-
-                report.update(run_experiment(args, op, dy, report_group, forward, bench_backward))
-            elif args.skip != "performance":
+            if args.skip != "performance":
                 names = {"forward": "mega_moe_w8a8_training_forward", "backward": "mega_moe_w8a8_backward"}
                 report["kernel_ms"] = profile_calls(
                     bench_forward, bench_backward, names, args, args.output / f"rank_{rank}_profiler.json", report_group
                 )
                 report["kernel_alignment"] = args.kernel_benchmark
-            if args.timer and not args.ep8_overlap:
+            if args.timer:
                 from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
 
                 def snapshot():
@@ -898,11 +927,19 @@ def main():
             )
         if not passed:
             raise AssertionError(f"W8A8 validation failed: see {args.output / 'report.json'}")
+    except Exception as exc:
+        if args.trace_once:
+            group.abort(exc)
+        raise
     finally:
         weight_hooks.close()
         if op is not None:
             op.destroy()
-        dist.destroy_process_group()
+        if args.trace_once:
+            if sys.exc_info()[0] is None:
+                group.close()
+        else:
+            dist.destroy_process_group()
 
 
 if __name__ == "__main__":

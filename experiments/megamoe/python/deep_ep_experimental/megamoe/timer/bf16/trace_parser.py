@@ -30,6 +30,8 @@ _BACKWARD_TASK_NAMES = {
     ("AIV_BW_COMBINE", 0x4230): "AIV_BW_COMBINE_PUT",
     ("AIV_BW_COMBINE", 0x4232): "AIV_BW_COMBINE_LOCAL",
     ("AIV_BW_COMBINE", 0x4233): "AIV_BW_COMBINE_MTE",
+    ("AIV_BW_DP_SEND", 0x4301): "AIV_BW_AG_MIDDLE",
+    ("AIV_BW_DP_SEND", 0x4302): "AIV_BW_AG_TAIL",
 }
 
 
@@ -122,7 +124,12 @@ def decode(path, rank):
                 stage = p.AIV_FORWARD_STAGES.get(task.get("task_flags"))
                 if stage:
                     name = stage
-                    if name not in ("AIV_GMM1_WAIT", "AIV_GMM2_WAIT", "AIV_SWIGLU_MTE2"):
+                    if name.startswith("AIV_AG_PUT_S"):
+                        site = int(name[-1])
+                        ordinal = task["row_start"]
+                        task = dict(ag_site=site, tile_index=ordinal, peer_rank=task["peer_rank"],
+                                    fragment=ordinal // 7, tile_bytes=task["n_count"], timing="submission")
+                    elif name not in ("AIV_GMM1_WAIT", "AIV_GMM2_WAIT", "AIV_SWIGLU_MTE2"):
                         # Standalone intervals have no expert or matrix coordinates.
                         task = {}
                 elif name == "AIV_FORWARD_STAGE":
@@ -144,6 +151,11 @@ def decode(path, rank):
             if name == "AIV_BW_DISPATCH" and task.get("task_flags") == 0x2000:
                 name = "AIV_BW_REDISPATCH_X"
             name = _BACKWARD_TASK_NAMES.get((name, task.get("task_flags")), name)
+            if name.startswith("AIV_BW_AG_"):
+                ordinal = task["row_start"]
+                task = dict(coordinate_system="ag_tile", tile_index=ordinal, fragment=ordinal // 7,
+                            tile_bytes=task["n_count"], peer_rank=task["peer_rank"], timing="mte_completion",
+                            window="middle" if name.endswith("_MIDDLE") else "tail")
             if "_BW_SHARED_" in name and "expert_id" in task:
                 task.pop("expert_id")
                 task["coordinate_system"] = "local_tokens"
@@ -486,6 +498,29 @@ def write_trace(path, events):
     path.write_text(json.dumps({"displayTimeUnit": "ns", "traceEvents": events}, ensure_ascii=False), encoding="utf-8")
 
 
+def validate_ag_capture(rank, puts, counts):
+    if len(counts) != 5 or any(not 0 <= n <= 28 for n in counts):
+        raise ValueError(f"rank={rank}: invalid AG tile_counts")
+    expected = [(s, i, (rank + 1 + i % 7) % 8, 16384) for s, n in enumerate(counts, 1) for i in range(n)]
+    actual = sorted((t["ag_site"], t["tile_index"], t["peer_rank"], t["tile_bytes"]) for t in puts)
+    if expected != actual:
+        raise ValueError(f"rank={rank}: AG Timer submissions differ from completed tile_counts")
+
+
+def validate_backward_ag_capture(rank, events, counts):
+    if len(counts) != 2 or any(type(n) is not int or not 0 <= n <= 64 for n in counts):
+        raise ValueError(f"rank={rank}: invalid backward AG tile_counts")
+    actual = []
+    for event in events:
+        if event["name"].startswith("AIV_BW_AG_"):
+            t = event["task"]
+            actual.append((t["tile_index"], t["window"], t["peer_rank"], t["fragment"], t["tile_bytes"], event["core_id"]))
+    expected = [(i, "middle" if i < counts[0] else "tail", (rank + 1 + i % 7) % 8, i // 7, 16384, 2)
+                for i in range(sum(counts))]
+    if sorted(actual) != expected:
+        raise ValueError(f"rank={rank}: backward AG Timer copies differ from completed tile_counts")
+
+
 def export_rank(directory, rank, *, include_wait=False, output_dir=None):
     directory = Path(directory)
     output = Path(output_dir) if output_dir is not None else directory
@@ -497,6 +532,21 @@ def export_rank(directory, rank, *, include_wait=False, output_dir=None):
             events, info = decode(path, rank)
             if info["phase"] != phase:
                 raise ValueError(f"{path}: phase does not match filename")
+            manifest = directory / f"rank_{rank}_capture.json"
+            metadata = json.loads(manifest.read_bytes()).get(f"{phase}_ag") if manifest.is_file() else None
+            if phase == "backward" and metadata:
+                validate_backward_ag_capture(rank, events, metadata["tile_counts"])
+            if phase == "forward":
+                if metadata:
+                    puts = [e["task"] for e in events if e["name"].startswith("AIV_AG_PUT_S")]
+                    validate_ag_capture(rank, puts, metadata["tile_counts"])
+                    start, end = metadata["retire_cycles"]
+                    if not 0 < start <= end:
+                        raise ValueError(f"rank={rank}: invalid AG retirement interval")
+                    events.append(dict(name="AIV_AG_RETIRE", phase="forward", rank=rank, core_id=1,
+                                       group_id=0, core_type="AIV", sub_id=0, slot=None, wave_id=-1,
+                                       start_cycle=start, end_cycle=end,
+                                       task=dict(tile_counts=metadata["tile_counts"], timing="completion check")))
             phases[phase] = events
             (output / f"rank_{rank}_{phase}_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
             with (output / f"rank_{rank}_{phase}_parsed.csv").open("w", newline="", encoding="utf-8") as stream:

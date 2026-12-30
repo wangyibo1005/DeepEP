@@ -87,7 +87,7 @@ enum DynamicTimingType {
 };
 
 // W8A8 passive forward intervals, distinguished by task_flags.
-// Keep in sync with the training trace decoder.
+// Keep legacy *_WAIT IDs reserved for decoding older captures.
 enum class AivStage : uint32_t {
     AIV_INPUT_QUANT = 0x1101,
     AIV_RESET = 0x1102,
@@ -101,6 +101,11 @@ enum class AivStage : uint32_t {
     AIV_COMBINE_DRAIN = 0x110a,
     AIV_FINAL_SYNC_WAIT = 0x110b,
     AIV_EXPORT_COUNTS = 0x110c,
+    AIV_AG_PUT_S1 = 0x1111,
+    AIV_AG_PUT_S2 = 0x1112,
+    AIV_AG_PUT_S3 = 0x1113,
+    AIV_AG_PUT_S4 = 0x1114,
+    AIV_AG_PUT_S5 = 0x1115,
 };
 
 constexpr int64_t kMagic = 0x44455054524e5431LL;  // DEPTRNT1

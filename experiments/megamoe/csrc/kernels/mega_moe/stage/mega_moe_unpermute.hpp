@@ -16,6 +16,10 @@
 #include "common/mega_moe_utils.hpp"
 #include "../common/mega_moe_utils.hpp"
 
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
+#include "mega_moe_ag_tiles.hpp"
+#endif
+
 namespace MegaMoeImpl {
 
 using namespace AscendC;
@@ -29,6 +33,9 @@ struct TokenUnpermuteConfig {
     uint32_t fullTokenChunkJobCount;
     MegaMoeUnpermuteBufferConfig fullTokenChunkConfig;
     MegaMoeUnpermuteBufferConfig tailTokenChunkConfig;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
+    AgTileSender* ag = nullptr;
+#endif
 };
 
 struct TokenUnpermuteScratch {
@@ -364,6 +371,9 @@ __aicore__ inline void UnpermuteFullTokenY(const TokenUnpermuteConfig& ctx, cons
         WaitFlag<HardEvent::V_MTE2>(id);
         DataCopy(in, source[token * routed], routed);
         if (firstInGroup && ctx.sharedDownReady) {
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
+            if (ctx.ag) ctx.ag->DuringWait(4, ctx.sharedDownReady + g * INT_CACHELINE, target);
+#endif
             WaitUntilGmFlagAtLeast(ctx.sharedDownReady + g * INT_CACHELINE, target);
         }
         DataCopy(in[routed], shared[token * h], h);

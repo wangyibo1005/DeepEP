@@ -39,7 +39,7 @@ __schedmode__(1) __global__
                                          GM_ADDR workspace, GM_ADDR dispatch, GM_ADDR scales,
                                          GM_ADDR routes, GM_ADDR gateUp, GM_ADDR staging,
                                          MegaMoeTilingData tiling, uint64_t ffts_addr, GM_ADDR timerAddr,
-                                         MegaMoeImpl::SharedBF16Args shared)
+                                         MegaMoeImpl::SharedBF16Args shared, MegaMoeImpl::AgTileArgs ag)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
@@ -54,7 +54,18 @@ __schedmode__(1) __global__
             workspace, &tiling, nullptr);
     op.BindTrainingState(dispatch, scales, routes, gateUp, staging);
     op.SetTrainingTimer(timer.Enabled() ? &timer : nullptr);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    MegaMoeImpl::AgTileSender sender{ag, timer.Enabled() ? &timer : nullptr};
+    if constexpr (g_coreType == AIV) {
+        if (ag.sites && GetBlockIdx() < 2U) op.BindAg(&sender);
+    }
+#endif
     op.ProcessWithSharedExpert(shared);
+#ifdef DEEPEP_MEGAMOE_UDMA
+    if constexpr (g_coreType == AIV) {
+        if (ag.sites && GetBlockIdx() < 2U) sender.Publish(GetSubBlockIdx());
+    }
+#endif
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();
 #endif
@@ -64,23 +75,43 @@ __schedmode__(1) __global__
 extern "C" decltype(mega_moe_w8a8_training_forward_do) mega_moe_w8a8_training_forward_shared_do;
 #endif
 
+#if defined(DEEPEP_MEGAMOE_UDMA) && (!defined(DEEPEP_W8A8_FWD_SHARED) || DEEPEP_W8A8_FWD_SHARED)
+// Run after the forward on its stream. This is deliberately a separate
+// profiler task: the main pipeline never waits for the experimental QPs.
+__schedmode__(1) __global__ __mix__(1, 2) void mega_moe_ag_retire(MegaMoeImpl::AgTileArgs ag, uint64_t ffts)
+{
+#if defined(__NPU_DEVICE__)
+    InitSocState();
+    util_set_ffts_config(ffts);
+    if constexpr (g_coreType == AIV) {
+        if (GetBlockIdx() != 0U) return;
+        MegaMoeImpl::RetireAgTiles(ag);
+    }
+#endif
+}
+#endif
+
 extern "C" __attribute__((visibility("default"))) void DEEPEP_FWD_ENTRY(
     uint32_t block_dim, uint32_t ub_bytes, void* stream, uint8_t* context, uint8_t* x, uint8_t* ids, uint8_t* p,
     uint8_t* w1, uint8_t* w2, uint8_t* s1, uint8_t* s2, uint8_t* y, uint8_t* counts, uint8_t* workspace,
     uint8_t* dispatch, uint8_t* scales, uint8_t* routes, uint8_t* gate_up, uint8_t* staging, const uint8_t* tiling_host,
-    uint64_t ffts_addr, uint8_t* timer, const MegaMoeImpl::SharedBF16Args* shared)
+    uint64_t ffts_addr, uint8_t* timer, const MegaMoeImpl::SharedBF16Args* shared,
+    const MegaMoeImpl::AgTileArgs* ag)
 {
 #if defined(DEEPEP_W8A8_FWD_SHARED) && !DEEPEP_W8A8_FWD_SHARED
     // Use the original device predicate. shared->output alone does not imply a fused shared MLP.
     if (shared->f != 0) {
         mega_moe_w8a8_training_forward_shared_do(block_dim, ub_bytes, stream, context, x, ids, p, w1, w2, s1, s2,
                                                  y, counts, workspace, dispatch, scales, routes, gate_up, staging,
-                                                 tiling_host, ffts_addr, timer, shared);
+                                                 tiling_host, ffts_addr, timer, shared, ag);
         return;
     }
 #endif
     const auto& tiling = *reinterpret_cast<const MegaMoeTilingData*>(tiling_host);
     DEEPEP_FWD_KERNEL<<<block_dim, ub_bytes, stream>>>(context, x, ids, p, w1, w2, s1, s2, y, counts,
                                                        workspace, dispatch, scales, routes, gate_up,
-                                                       staging, tiling, ffts_addr, timer, *shared);
+                                                       staging, tiling, ffts_addr, timer, *shared, *ag);
+#if defined(DEEPEP_MEGAMOE_UDMA) && (!defined(DEEPEP_W8A8_FWD_SHARED) || DEEPEP_W8A8_FWD_SHARED)
+    if (ag->sites) mega_moe_ag_retire<<<1, ub_bytes, stream>>>(*ag, ffts_addr);
+#endif
 }

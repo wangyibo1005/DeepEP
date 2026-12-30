@@ -371,6 +371,9 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
             else:
                 caller.wait_event(operand.ready)
         q1, q2 = (operand.forward_pair for operand in prepared)
+    ag = ()
+    if getattr(owner, "_forward_ag_sites", 0):
+        ag = (owner._forward_ag_input, owner._forward_ag_sites, owner._forward_ag_limit)
     state = owner._plan.training_forward(
         x,
         ids,
@@ -389,7 +392,11 @@ def _launch_forward(owner, x, ids, p, w1, w2, out, limit, save_gate_up, save_dis
         shared,
         owner.dispatch_bf16,
         owner._udma_stages,
+        *ag,
     )
+    if getattr(owner, "_forward_ag_input", None) is not None:
+        owner.tile_counts = state.tile_counts if ag else None
+        owner._ag_retire_cycles = state.ag_retire_cycles if ag else None
     return state, q1, allocations
 
 
@@ -540,6 +547,9 @@ class W8A8Function(torch.autograd.Function):
             )
         if capture is not None:
             capture.forward = state.timer
+            if getattr(owner, "_forward_ag_sites", 0):
+                capture.tile_counts = state.tile_counts
+                capture.ag_retire_cycles = state.ag_retire_cycles
         ctx.expert_counts = state.counts.to("cpu", non_blocking=True)
         ctx.counts_ready = torch.npu.current_stream().record_event()
         offsets = torch.cat((state.counts.new_zeros(1), state.counts.cumsum(0, dtype=torch.int32)))
@@ -718,6 +728,8 @@ class W8A8Function(torch.autograd.Function):
                 torch.autograd.graph.increment_version(destinations)
             if capture is not None:
                 capture.backward = timer
+                if getattr(owner, "_backward_ag_mode", 0):
+                    capture.backward_tile_counts = plan.tile_counts
         if finish_shared is not None:
             dx = (dx.float() + shared_dx.float()).to(dx.dtype)
         if destinations:

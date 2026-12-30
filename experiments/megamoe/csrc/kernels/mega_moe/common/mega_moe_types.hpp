@@ -138,6 +138,7 @@ struct NativePendingFix {
 };
 #endif
 
+struct AgTileSender;
 struct GMMAddrInfo {
     __gm__ int32_t* combineRowsReady{nullptr};
     GM_ADDR aGlobal;
@@ -172,6 +173,9 @@ struct GMMAddrInfo {
 #ifdef DEEPEP_MEGAMOE_TIMER
     MegaMoeTrainTimerDevice* trainingTimer = nullptr;
     uint32_t trainingRowInExpert = 0;
+#endif
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
+    AgTileSender* ag = nullptr;
 #endif
 };
 

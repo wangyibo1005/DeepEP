@@ -1,8 +1,6 @@
 # 单机 8 卡跑通 MegaMoE W8A8 训练打点
 
-目标是在一台 8 卡 Ascend 950 上运行一次训练前反向采集，拿到带等待事件的 Perfetto 时间线。测试程序自动生成输入、路由和权重，无需模型文件或数据集。
-
-要对比 MegaMoE 与 AllGather 串行和并行的耗时（前向 3 次通信，反向 4 次通信），见 [EP8 双流对照实验](README-w8a8-ep8-overlap.md)。
+在一台 8 卡 Ascend 950 上，脚本只跑 **一次 MegaMoE 前向和一次反向**，同时采集两份 Perfetto 时间线。输入、路由和权重在本地生成。默认开启[算子内 16 KiB 分片](README-w8a8-ep8-ag.md)，没有外部 AllGather、预热、重复测量或 msprof 对照。
 
 **已有匹配的 Timer wheel** 时，在加载好 CANN 的仓库根目录运行下列命令，然后看第 5 步。
 
@@ -57,28 +55,9 @@ ls -lh dist/tuna-wheels/
 "$PYTHON" -m pip install --no-index --find-links "$PWD/dist/tuna-wheels" -r requirements-build.txt
 ```
 
-## 3. 首次上机先验证 8 卡 HCCL
+## 3. 确认启动环境
 
-下面的测试先对 8 个 rank 编号求和，再用 MegaMoE 初始化时用到的 `all_gather_object` 收集编号。通过后 rank 0 会打印 `HCCL OK 28.0 [0, 1, 2, 3, 4, 5, 6, 7]`。如已在这台机器的相同环境验证过，可以跳过。
-
-```bash
-"$PYTHON" -m torch.distributed.run --standalone --nproc-per-node=8 --no-python "$PYTHON" -c '
-import os, torch, torch_npu
-import torch.distributed as dist
-rank = int(os.environ["LOCAL_RANK"])
-torch.npu.set_device(rank)
-dist.init_process_group("hccl")
-x = torch.tensor([rank], dtype=torch.float32).npu()
-dist.all_reduce(x)
-total = x.item()
-peers = [None] * 8
-dist.all_gather_object(peers, rank)
-assert total == 28 and peers == list(range(8)), (total, peers)
-if rank == 0:
-    print("HCCL OK", total, peers)
-dist.destroy_process_group()
-'
-```
+启动脚本通过 torchrun 的 TCPStore 协调 8 个本机进程。主机侧交换配置和执行屏障，设备上的跨卡传输由 MegaMoE 和 SHMEM 完成。这个入口无需初始化 HCCL 进程组。请确保能使用 Linux 的 `timeout` 命令，8 个进程能访问同一个结果目录。
 
 ## 4. 编译打点版并运行
 
@@ -96,7 +75,7 @@ PIP_NO_INDEX=1 PIP_FIND_LINKS="$PWD/dist/tuna-wheels" \
   bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --build
 ```
 
-[启动脚本](run_w8a8_ep8_trace.sh) 选择 `w8a8_train`、`DEEPEP_MEGAMOE_TIMER=ON` 和 `DEEPEP_MEGAMOE_TIMER_DETAIL=OFF`，安装 wheel 后自动拉起 8 个进程。运行时由 DeepEP 先加载 wheel 自带的 SHMEM。**无需手动把源码目录的 SHMEM 加到 LD_LIBRARY_PATH。**
+[启动脚本](run_w8a8_ep8_trace.sh) 默认选择 `w8a8_train`、`DEEPEP_MEGAMOE_TIMER=ON` 和 `DEEPEP_MEGAMOE_TIMER_DETAIL=OFF`，安装 wheel 后自动拉起 8 个进程。运行时由 DeepEP 先加载 wheel 自带的 SHMEM。**无需手动把源码目录的 SHMEM 加到 LD_LIBRARY_PATH。**
 
 本次配置为 EP8，均衡路由，每卡 4096 个 token，H3584、FFN1792、TopK8，每卡 8 个路由专家和 1 个融合共享专家。全局 64 个路由专家，每卡接收 32768 行。使用 2D MXFP8 权重，Gate/Up 保存为 BF16，反向重传 X。此配置可观察机内流水，无法复现 EP32 跨机通信或 MoonEP/FlexBal 副本归并。
 
@@ -115,36 +94,51 @@ ls -lh "$OUT"/traces/all_rank_{forward,backward}_trace.json
 | --- | --- |
 | `traces/all_rank_forward_trace.json` | 8 卡前向，按 Wave 查看调度 |
 | `traces/all_rank_backward_trace.json` | 8 卡反向，查看计算与等待 |
-| `traces/rank_0_forward_detail_trace.json` | 单卡前向，按 V 核查看等待、搬入和计算 |
+| `traces/rank_0_forward_detail_trace.json` | 单卡前向，按 V 核查看搬入、计算和通信 |
 | `traces/rank_0_backward_detail_trace.json` | 单卡逐任务明细，其他 rank 替换数字 |
 | `timer/rank_*_time.bin` | 8 卡前反向共 16 份原始数据，建议保留 |
 | `report.json`、`run.log` | 运行配置、校验结果和训练脚本日志 |
 
-脚本检查 8 卡的 `timer_exact`、`entry_exact` 及两份合并时间线的 rank 覆盖。默认 `--skip precision` 跳过独立小算子精度对照。打点采用 1 轮预热、1 轮 profiler 采样，另采一对前反向。正式评估性能应使用关闭 Timer 的构建及多轮采样。
+在 Perfetto 中搜索 `AIV_AG_PUT_S`、`AIV_AG_RETIRE`、`AIV_BW_AG_MIDDLE` 和 `AIV_BW_AG_TAIL`。脚本检查 8 卡路由行数、分片计数与接收数据，以及两份时间线的 rank 覆盖。单次采集不做独立精度对照，不能据此判断性能损失。
 
-### 看懂前向 V 核的空白
+需要把两份合并 JSON 传回 `root@10.83.40.120:/home/wyb00939310/` 时，单独执行以下命令。省略目录将选择最近带有 `traces/` 的 EP8 输出目录。
 
-首次使用新增点位时，按第 4 步用 `--build` 重编译并重新采集。普通 Timer 已包含这些点位，保持 `DEEPEP_MEGAMOE_TIMER_DETAIL=OFF` 即可。新版解析器能读取旧的 bin，但旧数据无法补出当时未采集的区间。
+```bash
+bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh "$OUT"
+```
 
-在 `all_rank_forward_trace.json` 中对齐同一 rank 的 `group_0_AIC_0`、`group_0_AIV_0` 和 `group_0_AIV_1`。先找 `AIV_GMM1_WAIT`，再向右看 `AIV_SWIGLU_MTE2` 和 `AIV_SWIGLU`。点击方块可查看 wave、专家和行列坐标。一个完整的 256 行 GMM1 tile 对应一次就绪检查和两组 128 行的搬入与激活。
+### 查看前向 V 核的工作
+
+按第 4 步用 `--build` 重新编译后，新的前向采集不再单独记录 GMM1、GMM2、共享 Gate/Up、路由计数、scratch 复用、输入同步及最终核间同步这七类 V 核等待。原有的跨卡等待、AIC 等待和反向打点仍可查看。旧 bin 仍能导出原先记录的事件。
+
+在 `all_rank_forward_trace.json` 中对齐同一 rank 的 `group_0_AIC_0`、`group_0_AIV_0` 和 `group_0_AIV_1`。查看 `AIV_SWIGLU_MTE2` 和 `AIV_SWIGLU` 时，点击方块可查看 wave、专家和行列坐标。一个完整的 256 行 GMM1 tile 对应两组 128 行的搬入与激活。
 
 | 事件 | 覆盖的代码 |
 | --- | --- |
 | `AIV_INPUT_QUANT`、`AIV_RESET` | 本卡输入量化与组包、工作区重置及准备 |
-| `AIV_INPUT_SYNC_WAIT`、`AIV_FINAL_SYNC_WAIT` | 输入准备完成后的核间同步、进入最终跨卡同步前的 V 核流水排空和核间同步 |
-| `AIV_SHARED_GATE_UP_WAIT`、`AIV_COUNT_READY_WAIT` | 等所有共享 Gate/Up 结果、等路由计数就绪 |
-| `AIV_GMM1_WAIT` | 等路由 Gate/Up tile 就绪，穿插执行的 Shared SwiGLU 单独计时 |
 | `AIV_SWIGLU_MTE2` | 从等待 UB 可复用到 Gate/Up 搬入完成，包含相关同步 |
-| `AIV_GMM2_WAIT` | Combine 发送前的阻塞式就绪检查，包含 AIV0 参与尾波发送的路径。非阻塞探测失败直接返回时不计入 |
-| `AIV_SCRATCH_WAIT`、`AIV_COMBINE_DRAIN`、`AIV_EXPORT_COUNTS` | 等临时缓冲区复用、收尾异步通信、导出专家计数。前两项取决于调度和传输路径 |
+| `AIV_COMBINE_DRAIN`、`AIV_EXPORT_COUNTS` | 收尾异步通信、导出专家计数。前者取决于传输路径 |
 
-脚本打印 rank 0 的主要点位数。本配置下，每卡路由 `AIV_SWIGLU_MTE2` 和 `AIV_SWIGLU` 预计各有 1792 个。共享激活的搬入仍包含在 `AIV_SHARED_SWIGLU` 中。
+脚本打印 rank 0 的主要点位数。本配置下，每卡路由 `AIV_SWIGLU_MTE2` 和 `AIV_SWIGLU` 预计各有 1792 个。共享激活的搬入仍包含在 `AIV_SHARED_SWIGLU` 中。时间线空白可能包含未计时的等待、调度和异步工作，不能据此推算空闲率。
 
-`WAIT` 记录执行等待函数的时间，含就绪检查和打点开销。条件已满足时也可能出现极短区间。异步流水可能同时工作，不能据此推算硬件空闲率。剩余空白可能包含调度、非阻塞探测和未单独计时的指令。
+### 找可用于 AllGather 的 V 核等待窗口
+
+当前版本可筛选反向窗口。前向 GMM1 和 GMM2 的筛选只适用于包含对应 WAIT 的历史数据，新采集的前向显示 `not observed` 属于预期。反向需要在编译时打开流水线标志位的详细打点。已有本地依赖 wheel 时，在仓库根目录运行以下命令。
+
+```bash
+PIP_NO_INDEX=1 PIP_FIND_LINKS="$PWD/dist/tuna-wheels" \
+  DEEPEP_MEGAMOE_TIMER_DETAIL=ON bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --build
+OUT=$(ls -dt results/w8a8-ep8-*/ | head -1)
+python3 experiments/megamoe/scripts/ep8_aiv_windows.py "$OUT/traces"
+```
+
+若有多个任务同时运行，用本次打印的 `Output` 设置 `OUT`。输出为 `$OUT/traces/aiv_windows.csv`。可以加 `--min-us 2` 只看连续至少 2 µs 的片段。脚本只需 Python 标准库。详细打点会改变执行时间，普通打点版需用默认的 `--build` 重新构建。
+
+[筛选原理、同步设计与 tile 实验](README-w8a8-ep8-aiv-windows.md) 说明了如何区分可见等待和实际可发送的时间。这一步只分析已有等待，不会向 MegaMoE 插入通信。
 
 ## 6. 重跑和离线解析
 
-只改运行参数时，修改启动脚本里的 `args` 数组，再运行不带 `--build` 的命令。已有 16 个原始文件时，可在有匹配解析器的 Python 环境重新导出，无需重新跑 NPU。
+只改分片开关或上限时，可直接传入[命令行参数](README-w8a8-ep8-ag.md)。已有 16 个原始文件和对应的 `rank_*_capture.json` 时，可在有匹配解析器的 Python 环境重新导出，无需重新跑 NPU。
 
 ```bash
 bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --export-only "$OUT/timer"
@@ -162,7 +156,7 @@ bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --export-only "$OUT/timer
 | 现象 | 处理 |
 | --- | --- |
 | `ssl module ... not available`、`No matching distribution` | 用 `curl -fsSL https://pypi.tuna.tsinghua.edu.cn/simple/build/ -o /dev/null` 检查镜像访问。按第 2 步安装，第 4 步保留两个 pip 变量。 |
-| `HcclAllreduce` 或 `HcclAllgather` 失败 | 先单独运行第 3 步。若同样失败，检查下方 plog 最早的报错、设备健康和软件版本。排障结束后取消 `ASCEND_LAUNCH_BLOCKING`。 |
+| TCPStore 超时 | 先查看 `run.log` 中最早报错的 rank，确认 8 个进程都启动成功且本机端口可用。 |
 | `Conflicting SHMEM library already loaded` | 执行 `echo "$LD_PRELOAD"` 和 `echo "$LD_LIBRARY_PATH"`，清除手工加入的外部 SHMEM 库或其目录，保留 CANN 和驱动路径。在新进程中运行下方检查。 |
 | `Timer ... disabled` 或 `Use a W8A8 training wheel` | 核实当前 Python 和安装路径，按第 4 步用 `--build` 重编译。只在运行时设置 Timer 环境变量无法给旧 wheel 增加点位。 |
 | `Missing or empty` | 确认传给 `--export-only` 的是含 16 个原始文件的 `timer/` 子目录，若缺失请先查该次 `run.log`。 |
@@ -183,6 +177,6 @@ core = require_native("EP8 check")
 import torch, torch_npu
 from deep_ep_experimental.megamoe import _C
 print("SHMEM", core.shmem_library_path())
-print("Timer", _C.timer_enabled)
+print("Timer", _C.timer_enabled, "EP8 AG", getattr(_C, "ep8_ag_version", 0))
 PY
 ```
