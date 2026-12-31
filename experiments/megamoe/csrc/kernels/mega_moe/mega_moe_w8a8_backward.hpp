@@ -338,7 +338,7 @@ private:
                                                   const Visit& visit) const;
     __aicore__ inline void QuantizeReplayRows(uint32_t first, uint32_t count);
     __aicore__ DEEPEP_W8A8_STAGE inline void QuantizeRawRows(uint32_t worker, uint32_t workers);
-    __aicore__ DEEPEP_W8A8_STAGE inline void ReplayBeforeDispatch();
+    __aicore__ DEEPEP_W8A8_STAGE inline void ReplayAllExperts();
     __aicore__ DEEPEP_W8A8_STAGE inline void ComputeSharedDhp();
     __aicore__ DEEPEP_W8A8_STAGE inline void ComputeStreamedSharedGradients(KernelGemm* sharedGemm);
     __aicore__ DEEPEP_W8A8_STAGE inline void PrepareSharedGradientInputs();
@@ -458,7 +458,7 @@ private:
                                               DpDuringDxDrain* dp = nullptr);
     __aicore__ DEEPEP_W8A8_STAGE inline void ComputeDBTiles();
     __aicore__ DEEPEP_W8A8_STAGE inline void ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
-                                                bool replayPerExpert);
+                                                bool replayPerExpert, bool replayAfterDispatch = false);
     __aicore__ DEEPEP_W8A8_STAGE inline void ComputeWgrad();
     __aicore__ DEEPEP_W8A8_STAGE inline void BackwardPipeline();
 #undef DEEPEP_W8A8_STAGE

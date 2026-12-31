@@ -416,7 +416,7 @@ __aicore__ inline void FusedTrain::DispatchTiles()
     WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
 }
 
-__aicore__ inline void FusedTrain::ReplayBeforeDispatch()
+__aicore__ inline void FusedTrain::ReplayAllExperts()
 {
     const uint32_t worker = VCore() / 2, workers = GetBlockNum();
     for (uint32_t e = 0; e < a.experts; ++e) {
@@ -786,7 +786,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTile(uint32_t e, uint32_t row,
 }
 
 __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert, uint32_t& combineSequence,
-                                                        bool replayPerExpert)
+                                                        bool replayPerExpert, bool replayAfterDispatch)
 {
     const uint32_t worker = VCore() / 2, sub = VCore() % 2, workers = GetBlockNum();
     uint32_t precedingTiles = 0;
@@ -798,9 +798,11 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     const uint32_t earlyX = perSourceX && hotExpert_ == UINT32_MAX ? 4U : a.experts;
     uint32_t nextX = 0U;
     ReplayWindow prefetched;
+    // AIV0 still prepares dY and consumes X using the original row/expert readiness flags.
+    const bool replayInLoop = replayPerExpert && !replayAfterDispatch;
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool primeExpert =
-        sub && replayPerExpert && !a.dispatchBf16 && (a.udmaStages & MegaMoeTransport::BackwardRedispatch);
+        sub && replayInLoop && !a.dispatchBf16 && (a.udmaStages & MegaMoeTransport::BackwardRedispatch);
 #endif
     for (uint32_t e = 0; e < a.experts; ++e) {
         const uint32_t m = Rows(e);
@@ -918,7 +920,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     PrepareXExpert(nextX);
                 }
             }
-        } else if (replayPerExpert) {
+        } else if (replayInLoop) {
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (window.pending) finishWindow();  // No gradient tile on this lane.
 #endif
@@ -1371,6 +1373,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
 #endif
     const bool shared = a.shared.f != 0;
     const bool replayByExpert = shared && HasSavedGateUp(a.saveMode) && a.replaySourceX;
+    const bool replayAfterDispatch = replayByExpert && a.world == 8U;
     const bool replayBeforeDispatch = recompute && a.replaySourceX;
     const bool startRecomputeEarly = recompute && !shared && (replayBeforeDispatch || !a.replayRows);
     if constexpr (g_coreType == AIV) {
@@ -1395,7 +1398,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool sender = VCore() % 2U != 0;
         if (sender) {
             if (replayBeforeDispatch) {
-                ReplayBeforeDispatch();
+                ReplayAllExperts();
             } else if (!shared) {
                 if (a.replaySourceX) {
                     MegaMoeTrainTimerFixedScope timer(timer_, MegaMoeTrainTimer::AIV_BW_REDISPATCH_X);
@@ -1411,8 +1414,11 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // All AIV1 lanes dispatch once. Only the non-shared late path needs the publish above.
         if (sender) {
             DispatchTiles();
-            if (shared && !replayBeforeDispatch && !replayByExpert) {
-                // Shared source replay is handled either before dispatch or per expert.
+            if (replayAfterDispatch) {
+                // EP8 AIV1 completes all X GETs and publishes REPLAY_READY, including empty experts,
+                // before consuming gradients. Keep the normal dX Combine opportunities in the loop.
+                ReplayAllExperts();
+            } else if (shared && !replayBeforeDispatch && !replayByExpert) {
                 QuantizeRawRows(worker, GetBlockNum());
                 PublishFlag(REPLAY_READY, 0, worker, 1);
             }
@@ -1427,7 +1433,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             WaitWorkers(REPLAY_READY, 0, GetBlockNum(), a.experts);
         }
         uint32_t combineExpert = 0, combineSequence = 0;
-        ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert);
+        ConsumeGradientTiles(combineExpert, combineSequence, replayByExpert, replayAfterDispatch);
         const bool splitDxAndDp = HasSavedGateUp(a.saveMode);
         const bool dxLane = OwnsDxCombine();
         constexpr uint32_t batch = 8U;
