@@ -140,6 +140,11 @@ public:
                                              GM_ADDR staging)
     {
         BindForwardStaging(staging);
+        // Each zeroed ready line uses word 0 for its row count. Reserve word 1 of
+        // the first line for one arrival per Cube at the EP8 expert midpoint.
+        if (worldSize_ == 8U && staging && !params_.tilingData->scratchWaveSlots) {
+            halfExpertsReady_ = reinterpret_cast<__gm__ int32_t*>(staging) + 1;
+        }
         params_.workspaceInfo.savedDispatchBf16Ptr = scales ? nullptr : dispatch;
         params_.workspaceInfo.savedDispatchFp8Ptr = scales ? dispatch : nullptr;
         params_.workspaceInfo.savedDispatchScalePtr = scales;
@@ -167,6 +172,19 @@ public:
     }
 
 private:
+    __gm__ int32_t* halfExpertsReady_ = nullptr;
+    __aicore__ inline bool CanStartCombine(bool blocking)
+    {
+        if (!halfExpertsReady_) return true;
+        if (ReadGmByPassDCache(halfExpertsReady_) < static_cast<int32_t>(blockNum_)) {
+            // AIV1 must keep supplying GMM1 until it finishes Dispatch.
+            if (!blocking) return false;
+            MegaMoeTrainTimerWaitScope wait(trainingTimer_, MegaMoeTrainTimer::AIV_SYNC_WAIT);
+            WaitUntilGmFlagAtLeast(halfExpertsReady_, static_cast<int32_t>(blockNum_));
+        }
+        halfExpertsReady_ = nullptr;
+        return true;
+    }
     const SharedBF16Args* shared_ = nullptr;
     Catlass::Arch::Resource<Catlass::Arch::Ascend950>* sharedResource_ = nullptr;
     __aicore__ inline GM_ADDR SharedFlag(SharedWaveFlag flag)
@@ -799,6 +817,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
     constexpr bool twoWaves = false, rotatePair = false;
 #endif
     const auto send = [&](bool blocking) __aicore__ {
+        if (!CanStartCombine(blocking)) return false;
         if (!haveRange) {
             pending = PlanWave(sent, WaveWidth(sentWaves));
             haveRange = true;
@@ -1146,6 +1165,20 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
         }
     }
 
+    // Advance even on empty experts and Cubes with no assigned tile. A wave may
+    // straddle the midpoint, so signal at the expert boundary inside the wave.
+    const auto advanceExpert = [&]() __aicore__ {
+        ++gmm2Position.expertIdx;
+        gmm2Position.tokenIndexInExpert = 0U;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING)
+        if constexpr (g_coreType == AIC) {
+            if (halfExpertsReady_ && gmm2Position.expertIdx == (moeExpertPerRank_ + 1U) / 2U) {
+                if (gmm2AddrInfo.pendingFix) gmm2AddrInfo.pendingFix->Retire();
+                AscendC::AtomicAdd(halfExpertsReady_, int32_t(1));
+            }
+        }
+#endif
+    };
     while (!IsSameExpertTokenPosition(gmm2Position, waveEndPosition) && gmm2Position.expertIdx < moeExpertPerRank_) {
         if (gmm2Position.tokenIndexInExpert == 0U) {
             uint32_t expertTokenCount =
@@ -1156,8 +1189,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
 
         uint64_t expertRowCount = Get<M_VALUE>(gmm2ExpertState.problemShape);
         if (expertRowCount == 0U || gmm2Position.tokenIndexInExpert >= expertRowCount) {
-            ++gmm2Position.expertIdx;
-            gmm2Position.tokenIndexInExpert = 0U;
+            advanceExpert();
             continue;
         }
 
@@ -1180,8 +1212,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 if constexpr (CombineQuantMode != COMBINE_NO_QUANT) {
                     NotifyWaveGmm2Ready(waveCombineJob_, params_, gmm2Position.expertIdx);
                 }
-                ++gmm2Position.expertIdx;
-                gmm2Position.tokenIndexInExpert = 0U;
+                advanceExpert();
             }
             continue;
         }
@@ -1231,8 +1262,7 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
                 }
                 NotifyWaveGmm2Ready(waveCombineJob_, params_, gmm2Position.expertIdx);
             }
-            ++gmm2Position.expertIdx;
-            gmm2Position.tokenIndexInExpert = 0U;
+            advanceExpert();
         }
     }
 }
@@ -1541,6 +1571,8 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Process
     if constexpr (g_coreType == AIV && CombineQuantMode == COMBINE_NO_QUANT) {
         if (GetSubBlockIdx() == 0U && wave != 0U && params_.workspaceInfo.combineRowsReady != nullptr &&
             !(params_.tilingData->udmaStages & MegaMoeTransport::ForwardCombine)) {
+            // In the MTE path AIV0 can send the final wave independently of AIV1.
+            CanStartCombine(true);
             PipeBarrier<PIPE_ALL>();
             const uint32_t finalWaveIdx = wave - 1U;
             const auto buffers = InitWaveCombineBuffers<COMBINE_NO_QUANT, true, 4U>(commonConfig_, waveCombineScratch_);

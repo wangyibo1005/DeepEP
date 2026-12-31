@@ -7,7 +7,7 @@
 enum PipelineFlag : uint32_t {
     G1_SEQUENCE = 0,
     ACTIVATION_DONE = 1,
-    G2_SEQUENCE = 2,
+    DX_DONE = 2,
     DB_SEQUENCE = 3,
     DZ_DONE = 4,
     DW1_ESTIMATED_END = 5,
@@ -44,7 +44,8 @@ __aicore__ inline uint64_t FusedTrain::FlagAddress(uint32_t section, uint32_t e,
 // need the entire set, so they can wait on a single counter per stage.
 __aicore__ inline bool UsesCompletionCount(uint32_t section)
 {
-    return section == DZ_DONE || section == D_WGRAD_READY || section == WGRAD_READY || section == SHARED_VECTOR;
+    return section == DX_DONE || section == DZ_DONE || section == D_WGRAD_READY || section == WGRAD_READY ||
+           section == SHARED_VECTOR;
 }
 
 __aicore__ inline void FusedTrain::PublishFlag(uint32_t section, uint32_t e, uint32_t worker, uint32_t value)
@@ -538,6 +539,9 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
 __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t& sequence, bool wait,
                                                         DpDuringDxDrain* dp)
 {
+    // EP8 keeps all dX rows in packedY until the final drain. Leave its cursor
+    // untouched on opportunistic calls from replay and gradient production.
+    if (a.world == 8U && !wait) return false;
     const uint32_t worker = VCore() / 2;
     while (expert < a.experts) {
         const uint32_t m = Rows(expert);
@@ -1153,7 +1157,12 @@ __aicore__ inline void FusedTrain::ComputeEarlyDw2()
                 }
             }
         }
-        if (!finishDw2) ComputeOutputExpert(e, dzChecked);
+        if (!finishDw2) {
+            ComputeOutputExpert(e, dzChecked);
+            // Every Cube passes here once, even for an empty last expert. A hot
+            // expert's second visit only finishes dW2 and must not count again.
+            if (a.world == 8U && e + 1U == a.experts) PublishFlag(DX_DONE, 0, GetBlockIdx(), 1);
+        }
     }
 }
 
@@ -1416,7 +1425,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             DispatchTiles();
             if (replayAfterDispatch) {
                 // EP8 AIV1 completes all X GETs and publishes REPLAY_READY, including empty experts,
-                // before consuming gradients. Keep the normal dX Combine opportunities in the loop.
+                // before consuming gradients.
                 ReplayAllExperts();
             } else if (shared && !replayBeforeDispatch && !replayByExpert) {
                 QuantizeRawRows(worker, GetBlockNum());
@@ -1457,6 +1466,12 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             while (dp.lastExpert != 0U && !Rows(dp.lastExpert)) --dp.lastExpert;
         }
         if (dxLane) {
+            if (a.world == 8U) {
+#ifndef DEEPEP_MEGAMOE_TIMER_DETAIL
+                MegaMoeTrainTimerWaitScope wait(timer_, MegaMoeTrainTimer::AIV_SYNC_WAIT);
+#endif
+                WaitWorkers(DX_DONE, 0, workers);
+            }
             while (SendNextDxRowGroup(combineExpert, combineSequence, true, shareDp ? &dp : nullptr)) {
             }
 #ifdef DEEPEP_MEGAMOE_UDMA

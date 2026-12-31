@@ -200,7 +200,8 @@ def backward(root):
         "__aicore__ inline void FusedTrain::ComputeEarlyDw2",
     )
     dw += segment(s, fn("ComputeWgrad"), fn("ComputeSharedDhp"))
-    # The isolated replay has no Unpermute reader for dW1's finish estimate.
+    # No dX Combine consumer or Unpermute reader in the isolated replay.
+    dw = patch(dw, "            if (a.world == 8U && e + 1U == a.experts) PublishFlag(DX_DONE, 0, GetBlockIdx(), 1);", "")
     dw = patch(dw, "bool estimateEnd = CanPaceDxReads();", "bool estimateEnd = false;")
     dw = patch(
         dw,

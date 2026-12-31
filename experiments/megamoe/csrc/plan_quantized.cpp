@@ -333,10 +333,11 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
         }
         tiling_.topkWeightsPrefetch = 1;
         const uint32_t wave_rows = tiling_.mGroupsPerWave * MegaMoeImpl::L1_TILE_M_256;
-        tiling_.scratchWaveSlots = shared_experts == 0 && MegaMoeImpl::WaveScratchRows(
-                                                              tiling_.maxOutputSize, wave_rows) < tiling_.maxOutputSize
-                                       ? MegaMoeImpl::kWaveScratchSlots
-                                       : 0U;
+        // EP8 holds the first half of the experts until GMM2 finishes. A circular slot
+        // could otherwise need Combine to release it before Dispatch reaches that point.
+        const bool useRing = world != 8 && shared_experts == 0 &&
+                             MegaMoeImpl::WaveScratchRows(tiling_.maxOutputSize, wave_rows) < tiling_.maxOutputSize;
+        tiling_.scratchWaveSlots = useRing ? MegaMoeImpl::kWaveScratchSlots : 0U;
         tiling_.maxTilesPerExpert = CeilDiv(tiling_.maxOutputSize, MegaMoeImpl::L1_TILE_M_256) *
                                     CeilDiv(static_cast<uint32_t>(intermediate), 256U);
         tiling_.dispatchBufferConfig = DispatchConfig(tiling_, platform_.ub);
