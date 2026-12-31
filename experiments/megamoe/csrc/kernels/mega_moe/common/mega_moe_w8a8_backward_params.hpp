@@ -3,7 +3,6 @@
 #include <cstdint>
 #include "mega_moe_transport.hpp"
 #include "mega_moe_shared_bf16_args.hpp"
-#include "mega_moe_w8a8_ag.hpp"
 
 namespace MegaMoeTrainW8A8 {
 constexpr uint32_t kMaxCachedExperts = 32;
@@ -36,10 +35,8 @@ struct TrainParams {
     uint16_t fp32WeightGrad;
     uint16_t rowMajorRecomputeWeight;
     uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
-    MegaMoeImpl::AgArgs ag;
-    uint64_t agDp;
 };
-static_assert(sizeof(TrainParams) == 512 + sizeof(MegaMoeImpl::AgArgs) + sizeof(MegaMoeImpl::SharedBF16Args),
+static_assert(sizeof(TrainParams) == 504 + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
 
 struct PeerLayout {

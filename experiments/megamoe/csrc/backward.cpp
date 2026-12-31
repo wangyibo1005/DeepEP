@@ -2,7 +2,6 @@
 // Modified by guofanfeng 2026
 
 #include "plan.hpp"
-#include "w8a8_ag.hpp"
 #include "bench_launch_barrier.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "shared_bf16.hpp"
@@ -218,7 +217,7 @@ int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens
 W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max_tokens, int64_t hidden, int64_t ffn,
                                    int64_t topk, int64_t experts, int64_t world, const torch::Tensor& like,
                                    uint64_t ffts, int64_t ranks_per_node,
-                                   const std::vector<int64_t>& dispatch_qp_weights, int64_t ag_size)
+                                   const std::vector<int64_t>& dispatch_qp_weights)
     : platform_(GetPlatformInfo()),
       rank_(aclshmem_my_pe()),
       world_(world),
@@ -256,13 +255,6 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
 #endif
     }
     auto* window = reinterpret_cast<void*>(address);
-    if (ag_size >= 0) {
-        const auto offset = MegaMoeTrainW8A8::PeerLayout(world, max_tokens, hidden, topk, experts, 1, true).total;
-        TORCH_CHECK(ag_size <= UINT32_MAX && world == 8 && ranks_per_node == world && experts == 8 &&
-                        offset + MegaMoeImpl::AgReserveBytes(ag_size) <= uint64_t(bytes),
-                    "Missing independent EP8 backward AG window");
-        InitAg(ag_, address + offset, ag_size, rank_, platform_.aic, true);
-    }
     const auto control = MegaMoeTrainW8A8::PeerLayout(world_, max_tokens_, hidden_, topk_, experts_, 1).xq;
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(window, required, 0, control));
     std::vector<uint64_t> addresses(world_);
@@ -270,11 +262,6 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
     // Order initialization after prior uses of a recycled allocation on the plan's stream.
     peers_ = torch::from_blob(addresses.data(), {world}, torch::kInt64).to(like.device(), torch::kInt64);
     peers_stream_ = c10_npu::getCurrentNPUStream(like.get_device()).unwrap();
-}
-
-torch::Tensor W8A8BackwardPlan::ag_snapshot(uint32_t source) const
-{
-    return AgSnapshot(ag_, source);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> W8A8BackwardPlan::backward(
@@ -384,14 +371,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.rowMajorRecomputeWeight = rowMajorRecompute;
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic, fp32_weight_grad);
     a.shared = local.args;
-    if (ag_.peers[0]) {
-        constexpr auto stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch |
-                                MegaMoeTransport::BackwardCombine;
-        TORCH_CHECK(source_replay && !recompute && !dispatch_bf16 && a.shared.f && token_pair.empty() &&
-                        (udma_stages & stages) == stages,
-                    "Deferred Combine needs fused saved Gate/Up, native X replay and UDMA");
-        a.ag = ag_;
-    }
     if (has_grad_out || !shared.empty()) {
         std::array<const torch::Tensor*, 4> outputs{&dw1, &dw2};
         size_t count = 2;
@@ -533,10 +512,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const int64_t flags =
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
     a.pipeline = scratch({flags * 16}, torch::kInt32);
-    if (ag_.peers[0]) a.agDp = scratch({r}, p_type);
     auto timer = capture_timer
                      ? AllocateW8A8Timer(dy, platform_.aic, r, f, e, k, p_type == torch::kFloat32, true, recompute,
-                                         int64_t{a.shared.m} * a.shared.f, ag_.peers[0] ? 17 : 0)
+                                         int64_t{a.shared.m} * a.shared.f)
                      : torch::Tensor{};
     auto* timer_addr = timer.defined() ? reinterpret_cast<uint8_t*>(address(timer)) : nullptr;
     deepep::megamoe::bench::AlignLaunch(stream.stream());

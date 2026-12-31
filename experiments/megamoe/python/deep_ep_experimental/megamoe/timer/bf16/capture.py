@@ -56,11 +56,6 @@ class TimerCapture:
         directory.mkdir(parents=True, exist_ok=True)
         rank = self.op._runtime.rank
         manifest = dict(rank=rank, world_size=self.op._runtime.world_size, phases=[], libraries={})
-        if getattr(self.op, "forward_ag_size", None) is not None:
-            manifest["forward_ag_size"] = self.op.forward_ag_size
-            manifest["backward_ag_size"] = self.op.backward_ag_size
-        if getattr(self.op, "ag_size", None) is not None:
-            manifest["ag_size"] = self.op.ag_size
         for name, tensor in (("forward", self.forward), ("backward", self.backward)):
             if tensor is not None:
                 values = tensor.detach().cpu().contiguous().numpy().astype("<i8", copy=False)

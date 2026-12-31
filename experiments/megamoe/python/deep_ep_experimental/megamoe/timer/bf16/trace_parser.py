@@ -17,6 +17,17 @@ from deep_ep._timer import core_info, merge_intervals, validate_event_lane, writ
 from . import protocol as p
 
 
+# Offline compatibility for EP8 experiments. These tags are absent from the device schema.
+_LEGACY_AG_STAGES = {
+    **{0x1110 + site: f"AIV_AG_PUT_S{site}" for site in range(1, 6)},
+    0x1120: "AIV_AG_READY_WAIT",
+    0x1121: "AIV_AG_PUT",
+    0x1122: "AIV_AG_WAIT",
+    0x1123: "AIV_AG_BARRIER_WAIT",
+    0x1124: "AIV_AG_COMPUTE_WAIT",
+}
+
+
 # The device reuses existing Timer slots for local shared work and asynchronous transfers.
 _BACKWARD_TASK_NAMES = {
     ("AIC_BW_DHP", 0x4120): "AIC_BW_SHARED_DHP",
@@ -120,7 +131,7 @@ def decode(path, rank):
                 if name in ("AIC_SYNC_WAIT", "AIV_SYNC_WAIT"):
                     task = {}
             if name == "AIV_FORWARD_STAGE" and 0x1120 <= task.get("task_flags", 0) <= 0x1124:
-                name = p.AIV_FORWARD_STAGES[task["task_flags"]]
+                name = _LEGACY_AG_STAGES[task["task_flags"]]
                 if phase == "backward":
                     name = name.replace("AIV_AG_", "AIV_BW_AG_")
                 if task["task_flags"] in (0x1121, 0x1122):
@@ -131,7 +142,8 @@ def decode(path, rank):
             elif phase == "forward" and "AIV_FORWARD_STAGE" in dynamic_names and name in (
                 "AIV_FORWARD_STAGE", "AIV_SWIGLU_WAIT", "AIV_COMBINE_WAIT"
             ):
-                stage = p.AIV_FORWARD_STAGES.get(task.get("task_flags"))
+                tag = task.get("task_flags")
+                stage = p.AIV_FORWARD_STAGES.get(tag) or _LEGACY_AG_STAGES.get(tag)
                 if stage:
                     name = stage
                     if name.startswith("AIV_AG_PUT_S"):

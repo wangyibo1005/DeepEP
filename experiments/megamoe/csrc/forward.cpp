@@ -2,9 +2,6 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
-#include "w8a8_ag.hpp"
-#include "check.hpp"
-#include <acl/acl.h>
 #include "bench_launch_barrier.hpp"
 #include "shared_bf16.hpp"
 #include "w8a8_udma_policy.hpp"
@@ -257,8 +254,7 @@ std::tuple<torch::Tensor, torch::Tensor> Plan::forward(
 #endif
 
 torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int64_t rows, int64_t ffn, int64_t experts,
-                                int64_t topk, bool fp32_topk, bool backward, bool recompute, int64_t sharedElements,
-                                int64_t agSlots)
+                                int64_t topk, bool fp32_topk, bool backward, bool recompute, int64_t sharedElements)
 {
 #ifndef DEEPEP_MEGAMOE_TIMER
     TORCH_CHECK(false, "Rebuild with DEEPEP_MEGAMOE_TIMER=ON before capturing training timers");
@@ -281,10 +277,8 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
     const int64_t dw2Tiles = recompute ? 0 : experts * CeilDiv(CeilDiv(ffn, tile) * CeilDiv(h, tile), int64_t{groups});
     const int64_t sharedBackwardTiles = sharedElements && backward
         ? 2 * CeilDiv(like.size(0), int64_t{MegaMoeImpl::kBf16SharedDownRows}) : 0;
-    // Both phases use AIV_FORWARD_STAGE on AIV1. Forward also stores
-    // activation markers in that family on AIV0.
-    const int64_t bound = backward ? std::max({coreTiles + dw2Tiles + sharedBackwardTiles, dw1Tiles, dispatchTiles, agSlots})
-                                   : 2 * activationTiles + sharedTiles + agSlots;
+    const int64_t bound = backward ? std::max({coreTiles + dw2Tiles + sharedBackwardTiles, dw1Tiles, dispatchTiles})
+                                   : 2 * activationTiles + sharedTiles;
 #ifdef DEEPEP_MEGAMOE_TIMER_DETAIL
     // The requested all-flag diagnostic can produce more records than GEMM
     // tasks. Keep the same 256MiB per-phase hard limit below.
@@ -316,12 +310,6 @@ torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int6
                                       recompute ? 0 : 2};
     timer.narrow(0, 0, kHeaderWords).copy_(torch::tensor(header, torch::kInt64));
     return timer;
-}
-
-// Read a source slice only after the EP8 trace has synchronized all ranks.
-torch::Tensor Plan::ag_snapshot(uint32_t source) const
-{
-    return AgSnapshot(ag_, source);
 }
 
 W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torch::Tensor p, torch::Tensor w1,
@@ -400,13 +388,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
     if (capture_timer) {
         const int64_t sharedElements = local.args.f ? m * local.args.f : 0;
         saved.timer = AllocateW8A8Timer(x, platform_.aic, capacity, n / 2, e, k, fp32_topk, false,
-                                        !gate_up.defined(), sharedElements, ag_.peers[0] ? 17 : 0);
-    }
-    if (ag_.peers[0]) {
-        constexpr auto stages = MegaMoeTransport::ForwardDispatch | MegaMoeTransport::ForwardCombine;
-        TORCH_CHECK(local.args.mxW2.data && m == 4096 && h == 3584 && k == 8 && !dispatch_bf16 &&
-                        !tiling.scratchWaveSlots && (tiling.udmaStages & stages) == stages,
-                    "AG requires fused EP8 MXFP8 4096x3584 TopK8 with full storage and UDMA");
+                                        !gate_up.defined(), sharedElements);
     }
     auto staging = AllocateW8ForwardStaging(tiling, options);
     deepep::megamoe::bench::AlignLaunch(stream.stream());
@@ -414,7 +396,7 @@ W8A8ForwardState Plan::training_forward(torch::Tensor x, torch::Tensor ids, torc
         platform_.block_dim, platform_.ub, stream.stream(), ptr(context_), ptr(x), ptr(ids), ptr(p), ptr(w1), ptr(w2),
         ptr(s1), ptr(s2), ptr(out), ptr(saved.counts), ptr(workspace_), ptr(saved.dispatch), ptr(saved.scales),
         ptr(saved.routes), ptr(saved.gate_up), ptr(staging), reinterpret_cast<const uint8_t*>(&tiling), ffts_,
-        ptr(saved.timer), &local.args, &ag_);
+        ptr(saved.timer), &local.args);
     return saved;
 }
 

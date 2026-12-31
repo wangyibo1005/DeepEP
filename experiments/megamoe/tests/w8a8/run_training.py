@@ -97,11 +97,6 @@ def arguments():
     parser.add_argument("--skip", choices=("precision", "performance"))
     parser.add_argument("--timer", action="store_true")
     parser.add_argument("--trace-once", action="store_true", help="Capture one fused EP8 forward and backward")
-    parser.add_argument("--ag-size", "--ag_size", type=int,
-                        help="Per-rank MiB in each EP8 AllGather (default 20, zero for schedule only)")
-    for phase in ("forward", "backward"):
-        parser.add_argument(f"--{phase}-ag-size", f"--{phase}_ag_size", type=int,
-                            help=f"Override --ag-size for {phase} only, in MiB per rank")
     parser.add_argument("--reverse-check", action="store_true", help="Bitwise-check three distinct microbatches in reverse backward order")
     parser.add_argument(
         "--microbatches",
@@ -111,17 +106,6 @@ def arguments():
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parse_training_args(parser)
-    for field in ("ag_size", "forward_ag_size", "backward_ag_size"):
-        size = getattr(args, field)
-        if size is not None and (not args.trace_once or not 0 <= size < 4096):
-            parser.error(f"--{field.replace('_', '-')} requires --trace-once and 0..4095 MiB per rank")
-    if args.trace_once:
-        if args.ag_size is None:
-            args.ag_size = 20
-        if args.forward_ag_size is None:
-            args.forward_ag_size = args.ag_size
-        if args.backward_ag_size is None:
-            args.backward_ag_size = args.ag_size
     if args.trace_once and (
         not args.timer or args.skip != "precision" or args.kernel_benchmark or args.microbatches
         or args.loops != 1 or args.warmup or args.framework_rebuild or args.save_dispatched_x
@@ -285,6 +269,36 @@ def regression_routes(inputs, args, world):
     return inputs
 
 
+def trace_once(args, op, group, step):
+    """Capture one forward/backward pair and check the balanced EP8 routing."""
+    import torch
+    from deep_ep_experimental.megamoe.timer.bf16.capture import TimerCapture
+
+    rank = group.rank()
+    timer = args.output / "timer"
+    torch.npu.synchronize()
+    group.barrier("trace-ready")
+    with TimerCapture(op) as capture:
+        result = step(with_counts=True)
+    torch.npu.synchronize()
+    capture.export(timer, parse=False)
+
+    rows = result["counts"].cpu().tolist()
+    check = dict(rank=rank, expert_rows=rows, routing_exact=rows == [args.seq] * args.expert_per_rank)
+    (timer / f"rank_{rank}_check.json").write_text(json.dumps(check))
+    group.barrier("trace-checked")
+    if rank == 0:
+        ranks = [json.loads((timer / f"rank_{r}_check.json").read_bytes()) for r in range(group.size())]
+        passed = all(r["routing_exact"] for r in ranks)
+        report = dict(passed=passed, ep=group.size(), config=vars(args), ranks=ranks)
+        path = args.output / "report.json"
+        path.write_text(json.dumps(report, indent=2, default=str))
+        if not passed:
+            raise RuntimeError(f"EP8 routing mismatch. See {path}")
+        print(f"EP8 routing OK. See {path}", flush=True)
+    group.barrier("trace-reported")
+
+
 def main():
     # Run the public wheel with the same CPU input snapshots and route combine as the BF16 device suite.
     test_dir = Path(__file__).resolve().parents[1]
@@ -306,15 +320,10 @@ def main():
     from experiments.megamoe.tests.w8a8.block_weights import BlockWeights
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
-    ag_options = {}
     if args.trace_once:
-        from inspect import signature
         from deep_ep_experimental.megamoe import StoreGroup
 
-        if "forward_ag_size" not in signature(SymmBuffer).parameters:
-            raise RuntimeError("Rebuild the wheel with --build for independent forward/backward AG sizes")
         group = StoreGroup.from_env(timeout=args.runtime_timeout)
-        ag_options = dict(forward_ag_size=args.forward_ag_size << 20, backward_ag_size=args.backward_ag_size << 20)
     else:
         dist.init_process_group("hccl")
         group = dist.group.WORLD
@@ -327,6 +336,8 @@ def main():
     op = None
     weight_hooks = ExitStack()
     try:
+        if args.trace_once and world != 8:
+            raise ValueError("--trace-once requires exactly 8 ranks")
         regression_routing = args.routing_mode.startswith('rank-balanced-')
         routing_mode = args.routing_mode
         if regression_routing:
@@ -406,7 +417,6 @@ def main():
             backward_dispatch=args.backward_dispatch,
             backward_combine=args.backward_combine,
             backward_dispatch_qp_weights=args.backward_dispatch_qp_weights,
-            **ag_options,
         )
         op.x, op.topk_idx, op.topk_weights = x, ids, p
         if args.framework_rebuild:
@@ -611,8 +621,6 @@ def main():
             return result
 
         if args.trace_once:
-            from experiments.megamoe.tests.w8a8.ep8_ag import trace_once
-
             trace_once(args, op, group, step)
             return
 

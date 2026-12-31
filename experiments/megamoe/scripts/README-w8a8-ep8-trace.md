@@ -1,8 +1,8 @@
 # 单机 8 卡跑通 MegaMoE W8A8 训练打点
 
-在一台 8 卡 Ascend 950 上，脚本只跑 **一次 MegaMoE 前向和一次反向**，同时采集两份 Perfetto 时间线。输入、路由和权重在本地生成。前后向各执行一次[算子内 UDMA AllGather，默认每卡 20 MiB](README-w8a8-ep8-ag.md)，没有外部 AllGather、预热、重复测量或 msprof 对照。
+在一台 8 卡 Ascend 950 上，脚本只跑 **一次 MegaMoE 前向和一次反向**，同时采集两份 Perfetto 时间线。输入、路由和权重在本地生成。前向按 Wave 穿插 Dispatch 与就绪的 Combine，反向按原有流水重传 X 并回传梯度。采集不插入额外的 AllGather，也没有预热、重复测量或 msprof 对照。
 
-**已安装支持分方向通信量的 Timer wheel** 时，在加载好 CANN 的仓库根目录运行下列命令，然后看第 5 步。
+从实验版切回原始流水时，按第 4 步使用 **`--build` 重新编译**。已安装匹配的 Timer wheel 时，在加载好 CANN 的仓库根目录运行下列命令，然后看第 5 步。
 
 ```bash
 unset ASCEND_LAUNCH_BLOCKING
@@ -16,7 +16,7 @@ bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh
 首次在服务器上拉取私仓时需要该仓库的读取权限。已有当前分支的工作区可以直接进入根目录。
 
 ```bash
-git clone -b train-w8a8 https://github.com/wangyibo1005/DeepEP.git
+git clone -b baseline https://github.com/wangyibo1005/DeepEP.git
 cd DeepEP
 ```
 
@@ -99,9 +99,9 @@ ls -lh "$OUT"/traces/all_rank_{forward,backward}_trace.json
 | `timer/rank_*_time.bin` | 8 卡前反向共 16 份原始数据，建议保留 |
 | `report.json`、`run.log` | 运行配置、校验结果和训练脚本日志 |
 
-在 Perfetto 中搜索 `AIV_AG_PUT`、`AIV_AG_WAIT`、`AIV_BW_AG_PUT` 和 `AIV_BW_AG_WAIT`。在各个 AIV1 上查看 `BARRIER_WAIT` 与首个 Combine 的边界。脚本检查 8 卡路由行数、逐源接收数据和打点顺序。单次采集不做独立精度对照，不能据此判断性能损失。
+脚本检查每张卡各专家的接收行数，并验证两份合并 trace 都覆盖 8 个 rank。单次采集跳过独立的输出和梯度精度对照。使用关闭 Timer 的构建和多轮采样评估性能。
 
-运行下面的命令，只将前向、反向两份合并 trace 和记录通信量和校验结果的 `report.json` 传到 `root@10.83.40.120:/home/wyb00939310/`。默认选择最近带有 `traces/` 的 EP8 目录，也可指定本次运行的输出目录。
+下面的命令会把前向、反向两份合并 trace 和运行报告 `report.json` 传到 `root@10.83.40.120:/home/wyb00939310/`。默认选择最近带有 `traces/` 的 EP8 目录，也可指定本次运行的输出目录。
 
 ```bash
 bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh
@@ -109,25 +109,31 @@ bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh
 bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh "$OUT"
 ```
 
-目标文件以运行目录名为前缀，分别以 `_forward.json`、`_backward.json`、`_report.json` 结尾。报告的 `ranks` 数组里有每卡的 `forward_receive_exact` 和 `backward_receive_exact`。任一文件缺失或为空时，脚本会在连接前退出。若最近一次只做了离线导出，请指定原始运行目录。
+目标文件以运行目录名为前缀，分别以 `_forward.json`、`_backward.json`、`_report.json` 结尾。报告的 `ranks` 数组里有每卡的 `expert_rows` 和 `routing_exact`。任一文件缺失或为空时，脚本会在连接前退出。若最近一次只做了离线导出，请指定原始运行目录。
 
-### 查看前向 V 核的工作
+### 看懂前向 V 核的空白
 
-按第 4 步用 `--build` 重新编译后，新的前向采集不再单独记录 GMM1、GMM2、共享 Gate/Up、路由计数、scratch 复用、输入同步及最终核间同步这七类 V 核等待。原有的跨卡等待、AIC 等待和反向打点仍可查看。旧 bin 仍能导出原先记录的事件。
+首次使用新增点位时，按第 4 步用 `--build` 重编译并重新采集。普通 Timer 已包含这些点位，保持 `DEEPEP_MEGAMOE_TIMER_DETAIL=OFF` 即可。新版解析器能读取旧的 bin，但旧数据无法补出当时未采集的区间。
 
-在 `all_rank_forward_trace.json` 中对齐同一 rank 的 `group_0_AIC_0`、`group_0_AIV_0` 和 `group_0_AIV_1`。查看 `AIV_SWIGLU_MTE2` 和 `AIV_SWIGLU` 时，点击方块可查看 wave、专家和行列坐标。一个完整的 256 行 GMM1 tile 对应两组 128 行的搬入与激活。
+在 `all_rank_forward_trace.json` 中对齐同一 rank 的 `group_0_AIC_0`、`group_0_AIV_0` 和 `group_0_AIV_1`。先找 `AIV_GMM1_WAIT`，再向右看 `AIV_SWIGLU_MTE2` 和 `AIV_SWIGLU`。点击方块可查看 wave、专家和行列坐标。一个完整的 256 行 GMM1 tile 对应一次就绪检查和两组 128 行的搬入与激活。
 
 | 事件 | 覆盖的代码 |
 | --- | --- |
 | `AIV_INPUT_QUANT`、`AIV_RESET` | 本卡输入量化与组包、工作区重置及准备 |
+| `AIV_INPUT_SYNC_WAIT`、`AIV_FINAL_SYNC_WAIT` | 输入准备完成后的核间同步、进入最终跨卡同步前的 V 核流水排空和核间同步 |
+| `AIV_SHARED_GATE_UP_WAIT`、`AIV_COUNT_READY_WAIT` | 等所有共享 Gate/Up 结果、等路由计数就绪 |
+| `AIV_GMM1_WAIT` | 等路由 Gate/Up tile 就绪，穿插执行的 Shared SwiGLU 单独计时 |
 | `AIV_SWIGLU_MTE2` | 从等待 UB 可复用到 Gate/Up 搬入完成，包含相关同步 |
-| `AIV_COMBINE_DRAIN`、`AIV_EXPORT_COUNTS` | 收尾异步通信、导出专家计数。前者取决于传输路径 |
+| `AIV_GMM2_WAIT` | Combine 发送前的阻塞式就绪检查，包含 AIV0 参与尾波发送的路径。非阻塞探测失败直接返回时不计入 |
+| `AIV_SCRATCH_WAIT`、`AIV_COMBINE_DRAIN`、`AIV_EXPORT_COUNTS` | 等临时缓冲区复用、收尾异步通信、导出专家计数。前两项取决于调度和传输路径 |
 
-脚本打印 rank 0 的主要点位数。本配置下，每卡路由 `AIV_SWIGLU_MTE2` 和 `AIV_SWIGLU` 预计各有 1792 个。共享激活的搬入仍包含在 `AIV_SHARED_SWIGLU` 中。时间线空白可能包含未计时的等待、调度和异步工作，不能据此推算空闲率。
+脚本打印 rank 0 的主要点位数。本配置下，每卡路由 `AIV_SWIGLU_MTE2` 和 `AIV_SWIGLU` 预计各有 1792 个。共享激活的搬入仍包含在 `AIV_SHARED_SWIGLU` 中。
 
-### 找可用于 AllGather 的 V 核等待窗口
+`WAIT` 记录执行等待函数的时间，含就绪检查和打点开销。条件已满足时也可能出现极短区间。异步流水可能同时工作，不能据此推算硬件空闲率。剩余空白可能包含调度、非阻塞探测和未单独计时的指令。
 
-当前版本可筛选反向窗口。前向 GMM1 和 GMM2 的筛选只适用于包含对应 WAIT 的历史数据，新采集的前向显示 `not observed` 属于预期。反向需要在编译时打开流水线标志位的详细打点。已有本地依赖 wheel 时，在仓库根目录运行以下命令。
+### 筛选 V 核等待窗口
+
+前向 GMM1 和 GMM2 等待使用普通 Timer 即可。反向窗口分析需要在编译时打开流水线标志位的详细打点。已有本地依赖 wheel 时，在仓库根目录运行以下命令。
 
 ```bash
 PIP_NO_INDEX=1 PIP_FIND_LINKS="$PWD/dist/tuna-wheels" \
@@ -138,11 +144,11 @@ python3 experiments/megamoe/scripts/ep8_aiv_windows.py "$OUT/traces"
 
 若有多个任务同时运行，用本次打印的 `Output` 设置 `OUT`。输出为 `$OUT/traces/aiv_windows.csv`。可以加 `--min-us 2` 只看连续至少 2 µs 的片段。脚本只需 Python 标准库。详细打点会改变执行时间，普通打点版需用默认的 `--build` 重新构建。
 
-[历史等待窗口分析](README-w8a8-ep8-aiv-windows.md) 说明了如何区分可见等待和实际可发送的时间。这一步只分析已有等待，不会向 MegaMoE 插入通信。
+[等待窗口分析](README-w8a8-ep8-aiv-windows.md) 说明如何按核筛选等待并排除可见通信区间。
 
 ## 6. 重跑和离线解析
 
-首次切换到分方向参数时加 `--build` 更新 wheel。之后用 [`--forward-ag-size 10 --backward-ag-size 30`](README-w8a8-ep8-ag.md) 分别调整前后向每卡输入量，单位为 MiB。用 `--ag-size 0` 保留相同的流水和屏障，关闭两个方向的 AG 数据传输。已有 16 个原始文件和对应的 `rank_*_capture.json` 时，可在有匹配解析器的 Python 环境重新导出，无需重新跑 NPU。
+修改启动脚本中的 `args` 数组可调整运行参数。已有 16 个原始文件和对应的 `rank_*_capture.json` 时，可离线导出，无需重新跑 NPU。离线解析器仍可读取此前的 AllGather 实验数据。
 
 ```bash
 bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --export-only "$OUT/timer"
@@ -181,6 +187,6 @@ core = require_native("EP8 check")
 import torch, torch_npu
 from deep_ep_experimental.megamoe import _C
 print("SHMEM", core.shmem_library_path())
-print("Timer", _C.timer_enabled, "EP8 AG", getattr(_C, "ep8_ag_version", 0))
+print("Timer", _C.timer_enabled)
 PY
 ```

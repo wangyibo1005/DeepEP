@@ -149,14 +149,15 @@ __aicore__ inline void FusedTrain::WaitReplayRows(uint32_t expert, uint32_t grou
     }
 }
 
-// All Vector lanes finish publishing local dY/X. In the AG plan only
-// AIV1 notifies the peers. AIV0 can start local activation immediately.
+// All Vector lanes finish publishing source dY/X and send their usual notifications.
+// Only AIV1 subsequently reads peer payloads. An AIV0 may start local activation
+// immediately after notifying, without participating in the AIV1 completion check.
 __aicore__ inline void FusedTrain::SourceFenceForSharedReplay()
 {
     MegaMoeTrainTimerWaitScope wait(timer_, MegaMoeTrainTimer::AIV_SYNC_WAIT);
     PipeBarrier<PIPE_ALL>();
     SyncAll<true>();
-    for (uint32_t rank = FenceWorker(); rank < a.world; rank += VCores()) {
+    for (uint32_t rank = VCore(); rank < a.world; rank += VCores()) {
         auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(rank, uint64_t(a.rank) * 64));
         WriteGmByPassDCache(signal, int32_t(a.generation));
     }
@@ -537,8 +538,6 @@ __aicore__ inline void FusedTrain::ComputeOutputExpert(uint32_t e, bool dzChecke
 __aicore__ inline bool FusedTrain::SendNextDxRowGroup(uint32_t& expert, uint32_t& sequence, bool wait,
                                                         DpDuringDxDrain* dp)
 {
-    // The final blocking drain is the only permitted dX sender in the AG schedule.
-    if (a.ag.peers[0] && !wait) return false;
     const uint32_t worker = VCore() / 2;
     while (expert < a.experts) {
         const uint32_t m = Rows(expert);
@@ -801,7 +800,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
     ReplayWindow prefetched;
 #ifdef DEEPEP_MEGAMOE_UDMA
     const bool primeExpert =
-        sub && replayPerExpert && !a.ag.peers[0] && !a.dispatchBf16 && (a.udmaStages & MegaMoeTransport::BackwardRedispatch);
+        sub && replayPerExpert && !a.dispatchBf16 && (a.udmaStages & MegaMoeTransport::BackwardRedispatch);
 #endif
     for (uint32_t e = 0; e < a.experts; ++e) {
         const uint32_t m = Rows(e);
@@ -919,7 +918,7 @@ __aicore__ inline void FusedTrain::ConsumeGradientTiles(uint32_t& combineExpert,
                     PrepareXExpert(nextX);
                 }
             }
-        } else if (replayPerExpert && !a.ag.peers[0]) {
+        } else if (replayPerExpert) {
 #ifdef DEEPEP_MEGAMOE_UDMA
             if (window.pending) finishWindow();  // No gradient tile on this lane.
 #endif
@@ -1393,7 +1392,6 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         if (HasSavedGateUp(a.saveMode)) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
-        const uint32_t workers = static_cast<uint32_t>(GetBlockNum());
         const bool sender = VCore() % 2U != 0;
         if (sender) {
             if (replayBeforeDispatch) {
@@ -1413,15 +1411,6 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         // All AIV1 lanes dispatch once. Only the non-shared late path needs the publish above.
         if (sender) {
             DispatchTiles();
-#ifdef DEEPEP_MEGAMOE_UDMA
-            if (a.ag.peers[0]) {
-                // Finish every X GET before posting any AG. This also publishes
-                // REPLAY_READY for empty experts and lanes without gradient work.
-                ReplayBeforeDispatch();
-                MegaMoeImpl::AgSender ag{a.ag, worker, workers, BackwardUdmaQueue(), timer_};
-                ag.Issue();
-            }
-#endif
             if (shared && !replayBeforeDispatch && !replayByExpert) {
                 // Shared source replay is handled either before dispatch or per expert.
                 QuantizeRawRows(worker, GetBlockNum());
@@ -1442,6 +1431,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool splitDxAndDp = HasSavedGateUp(a.saveMode);
         const bool dxLane = OwnsDxCombine();
         constexpr uint32_t batch = 8U;
+        const uint32_t workers = GetBlockNum();
         const uint32_t stride = workers * batch;
         const bool fitsDpBatch = a.ffn % 256U == 0U && a.ffn <= (65536U - 4096U) / (batch * sizeof(float));
         // At larger EP the dX lane can carry more remote traffic during this interval.
@@ -1461,26 +1451,6 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
             while (dp.lastExpert != 0U && !Rows(dp.lastExpert)) --dp.lastExpert;
         }
         if (dxLane) {
-#ifdef DEEPEP_MEGAMOE_UDMA
-            if (a.ag.peers[0]) {
-                // The dX producer keeps the entire output in packedY. Check
-                // disjoint sets of the same counters consumed by the drain.
-                {
-                    MegaMoeAivStageScope wait(timer_, MegaMoeTrainTimer::AivStage::AIV_AG_COMPUTE_WAIT);
-                    uint32_t tile = worker;
-                    for (uint32_t e = 0; e < a.experts; ++e) {
-                        const uint32_t tiles = (Rows(e) + 255U) / 256U;
-                        for (; tile < tiles; tile += workers) {
-                            auto* ready = reinterpret_cast<__gm__ int32_t*>(FlagAddress(DISPATCH_ROW_READY, e, tile));
-                            while (ReadGmByPassDCache(ready + 1) < int32_t((a.hidden + 255U) / 256U)) {}
-                        }
-                        tile -= tiles;
-                    }
-                }
-                MegaMoeImpl::AgSender ag{a.ag, worker, workers, BackwardUdmaQueue(), timer_};
-                ag.Retire();
-            }
-#endif
             while (SendNextDxRowGroup(combineExpert, combineSequence, true, shareDp ? &dp : nullptr)) {
             }
 #ifdef DEEPEP_MEGAMOE_UDMA
@@ -1507,15 +1477,6 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 Zero(a.dw2 + e * dw2Bytes, dw2Bytes);
             }
 
-#ifdef DEEPEP_MEGAMOE_UDMA
-        if (a.ag.peers[0]) {
-            // AIV0 reduced dP into local GM during the compute window. Join
-            // both lanes before AIV1 reads the staged rows on its retired QP.
-            PipeBarrier<PIPE_ALL>();
-            SyncAll<true>();
-            if (sender) SendStagedDp();
-        }
-#endif
         RankFence(1);
         if (shared) {
             for (uint32_t i = 0; i < GetBlockNum(); ++i) WaitFlagValue(SHARED_CUBE, 0, i, 0x7fffffffu);

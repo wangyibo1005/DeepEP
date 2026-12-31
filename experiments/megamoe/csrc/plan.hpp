@@ -13,7 +13,6 @@
 #include <vector>
 #include <torch/extension.h>
 #include "host_utils.hpp"
-#include "kernels/mega_moe/common/mega_moe_w8a8_ag.hpp"
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_bf16_tiling.hpp"
 
@@ -48,7 +47,7 @@ public:
          bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
          int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
-         bool w8a8_training = false, int64_t max_recv_tokens = 0, int64_t ag_size = -1);
+         bool w8a8_training = false, int64_t max_recv_tokens = 0);
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
@@ -79,7 +78,6 @@ public:
                                       bool capture_timer, bool fp32_topk, const StreamAllocations& inputs,
                                       const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
                                       uint32_t udma_stages);
-    torch::Tensor ag_snapshot(uint32_t source) const;
 
     int64_t workspace_bytes() const
     {
@@ -92,7 +90,6 @@ public:
     }
 
 private:
-    MegaMoeImpl::AgArgs ag_{};
     bool fits_bf16_dispatch_ = false;
     PlatformInfo platform_;
     MegaMoeTilingData tiling_;
@@ -119,10 +116,7 @@ class W8A8BackwardPlan {
 public:
     W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max_tokens, int64_t hidden, int64_t ffn, int64_t topk,
                      int64_t experts, int64_t world, const torch::Tensor& like, uint64_t ffts,
-                     int64_t ranks_per_node = 0, const std::vector<int64_t>& dispatch_qp_weights = {},
-                     int64_t ag_size = -1);
-
-    torch::Tensor ag_snapshot(uint32_t source) const;
+                     int64_t ranks_per_node = 0, const std::vector<int64_t>& dispatch_qp_weights = {});
 
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
         torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, c10::optional<torch::Tensor> scales,
@@ -148,7 +142,6 @@ private:
     c10::optional<c10::Stream> peers_stream_;
     torch::Tensor peers_;
     torch::Tensor dispatch_qp_plan_;
-    MegaMoeImpl::AgArgs ag_{};
     uint64_t ffts_;
 };
 
@@ -156,7 +149,7 @@ int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens
                                   bool replay = false);
 torch::Tensor AllocateW8A8Timer(const torch::Tensor& like, uint32_t groups, int64_t rows, int64_t ffn, int64_t experts,
                                 int64_t topk, bool fp32_topk, bool backward, bool recompute,
-                                int64_t sharedElements = 0, int64_t agSlots = 0);
+                                int64_t sharedElements = 0);
 
 }  // namespace deepep::megamoe
 

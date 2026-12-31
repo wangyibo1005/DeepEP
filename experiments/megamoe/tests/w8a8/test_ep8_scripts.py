@@ -1,17 +1,20 @@
 """Exercise the EP8 shell entry points without an NPU or SSH connection."""
 
 from array import array
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 from experiments.megamoe.tests.bf16.test_training_timer import put_event, raw_buffer
 from experiments.megamoe.tests.bf16.test_training_timer import timer as timer_fixture  # noqa: F401
+from experiments.megamoe.tests.w8a8.run_training import trace_once
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -33,38 +36,20 @@ def test_single_pair_preview():
     assert result.returncode == 0, result.stderr
     assert result.stdout.count("Namespace(") == 1
     for value in ("loops=1,", "warmup=0,", "trace_once=True", "timer=True", "kernel_benchmark=None",
-                  "microbatches=0", "ag_size=20"):
+                  "microbatches=0"):
         assert value in result.stdout
-    for size in (0, 1, 32):
-        result = preview("--ag-size", str(size))
-        assert result.returncode == 0, result.stderr
-        assert f"ag_size={size}," in result.stdout
+    assert "ag_size" not in result.stdout
 
 
-@pytest.mark.parametrize("options,forward,backward", [
-    ([], 20, 20),
-    (["--ag-size", "8"], 8, 8),
-    (["--forward-ag-size", "0"], 0, 20),
-    (["--backward-ag-size", "0", "--ag-size", "7"], 7, 0),
-    (["--ag-size", "0", "--backward-ag-size", "30"], 0, 30),
-    (["--forward-ag-size", "10", "--backward-ag-size", "30"], 10, 30),
+@pytest.mark.parametrize("args", [
+    ("--overlap",), ("--loops", "2"), ("--forward-ag", "1"), ("--backward-ag", "both"),
+    ("--ag-size", "0"), ("--forward-ag-size", "10"), ("--backward-ag-size", "20"),
 ])
-def test_independent_phase_overrides(options, forward, backward):
-    result = preview(*options)
-    assert result.returncode == 0, result.stderr
-    assert f"forward_ag_size={forward}," in result.stdout
-    assert f"backward_ag_size={backward}," in result.stdout
-
-
-@pytest.mark.parametrize("args", [("--overlap",), ("--loops", "2"), ("--forward-ag", "1"),
-                                  ("--backward-ag", "both"), ("--ag-size", "nan"),
-                                  ("--ag-size", "-1"), ("--ag-size", "4096"),
-                                  ("--forward-ag-size", "-1"), ("--backward-ag-size", "4096")])
 def test_reject_invalid_or_retired_options(args):
     assert preview(*args).returncode != 0
 
 
-def test_scp_only_two_traces_and_matching_ag_report(tmp_path):
+def test_scp_only_two_traces_and_matching_report(tmp_path):
     script = tmp_path / "experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh"
     script.parent.mkdir(parents=True)
     shutil.copyfile(SCRIPTS / script.name, script)
@@ -84,7 +69,7 @@ cp -L "$1" "$2" "$3" "$DEST/"
         return subprocess.run(["bash", str(script), *args], env=env, cwd=tmp_path, capture_output=True)
 
     def report(name):
-        return json.dumps(dict(run=name, ag_size_bytes=20 << 20, remote_bytes_per_rank_per_phase=140 << 20))
+        return json.dumps(dict(run=name, ep=8, passed=True))
 
     for name in ("old", "new"):
         folder = tmp_path / f"results/w8a8-ep8-{name}"
@@ -117,6 +102,64 @@ cp -L "$1" "$2" "$3" "$DEST/"
     assert len(list(dest.iterdir())) == 6
 
 
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_trace_one_graph(tmp_path, monkeypatch, corrupt):
+    calls = []
+    args = SimpleNamespace(output=tmp_path, seq=4096, expert_per_rank=8)
+    timer = tmp_path / "timer"
+    timer.mkdir()
+    op = object()
+
+    class Capture:
+        def __init__(self, owner):
+            assert owner is op
+
+        def __enter__(self):
+            calls.append("enter")
+            return self
+
+        def __exit__(self, *unused):
+            calls.append("exit")
+
+        def export(self, directory, *, parse):
+            calls.append("export")
+            assert directory == timer and not parse
+
+    def step(*, with_counts):
+        assert with_counts
+        calls.extend(["forward", "backward"])
+        return dict(counts=SimpleNamespace(cpu=lambda: array("i", [4096] * 8)))
+
+    def barrier(stage):
+        calls.append(stage)
+        if stage == "trace-checked":
+            local = json.loads((timer / "rank_0_check.json").read_text())
+            for r in range(1, 8):
+                peer = dict(local, rank=r)
+                if corrupt and r == 7:
+                    peer.update(expert_rows=[4095, 4097] + [4096] * 6, routing_exact=False)
+                (timer / f"rank_{r}_check.json").write_text(json.dumps(peer))
+
+    group = SimpleNamespace(rank=lambda: 0, size=lambda: 8, barrier=barrier)
+    monkeypatch.setitem(sys.modules, "deep_ep_experimental.megamoe.timer.bf16.capture",
+                        SimpleNamespace(TimerCapture=Capture))
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(npu=SimpleNamespace(synchronize=lambda: calls.append("sync"))))
+    with pytest.raises(RuntimeError, match="mismatch") if corrupt else nullcontext():
+        trace_once(args, op, group, step)
+    assert calls == [
+        "sync", "trace-ready", "enter", "forward", "backward", "exit", "sync", "export",
+        "trace-checked",
+    ] + ([] if corrupt else ["trace-reported"])
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["passed"] is not corrupt
+    assert len(report["ranks"]) == 8
+    assert report["ep"] == 8
+    assert report["ranks"][0]["expert_rows"] == [4096] * 8
+    assert report["ranks"][7]["routing_exact"] is not corrupt
+    assert "ag_size" not in json.dumps(report)
+
+
+# Archived Timer buffers can still be exported without loading the old operator.
 def ag_raw(timer, rank, phase, size=20 << 20, core=2):
     template, _ = raw_buffer(timer, phase=int(phase == "backward"), with_waves=True)
     layout = timer.p.layout(3, 32, with_waves=True)
@@ -142,8 +185,13 @@ def ag_raw(timer, rank, phase, size=20 << 20, core=2):
 def test_ag_parser_checks_owner_size_and_phase_order(timer_fixture, tmp_path, phase):  # noqa: F811
     timer = timer_fixture
     for size in (0, 20 << 20):
-        path = tmp_path / "test.bin"
+        path = tmp_path / f"rank_3_{phase}_time.bin"
         path.write_bytes(ag_raw(timer, 3, phase, size).tobytes())
+        (tmp_path / "rank_3_capture.json").write_text(json.dumps({f"{phase}_ag_size": size}))
+        trace = timer.export_rank(tmp_path, 3, include_wait=True)
+        puts = [e for e in trace if "AG_PUT" in e["name"]]
+        assert len(puts) == (7 if size else 0)
+        assert all(e["args"]["transfer_bytes"] == size for e in puts)
         events, info = timer.decode(path, 3)
         timer.validate_udma_ag(3, events, info, size)
         dispatch = "AIV_DISPATCH" if phase == "forward" else "AIV_BW_REDISPATCH_X_WAIT"
@@ -166,20 +214,25 @@ def test_ag_parser_checks_owner_size_and_phase_order(timer_fixture, tmp_path, ph
             timer.validate_udma_ag(3, timer.decode(path, 3)[0], info, size)
 
 
-@pytest.mark.parametrize("forward,backward", [(20, 20), (10, 30), (0, 12), (9, 0)])
-def test_single_launch_and_real_timer_export(timer_fixture, tmp_path, forward, backward):  # noqa: F811
-    """Stub only the NPU launch. Run the shell and wheel's offline parser on 16 real-format buffers."""
+def test_single_launch_and_real_timer_export(timer_fixture, tmp_path):  # noqa: F811
+    """Stub only the NPU launch. Run the shell and offline parser on 16 real-format buffers."""
     train = tmp_path / "experiments/megamoe/tests/w8a8/run_training.py"
     train.parent.mkdir(parents=True)
     train.touch()
     source = tmp_path / "raw"
     source.mkdir()
     for rank in range(8):
-        for phase in ("forward", "backward"):
-            raw = ag_raw(timer_fixture, rank, phase, (forward if phase == "forward" else backward) << 20)
-            (source / f"rank_{rank}_{phase}_time.bin").write_bytes(raw.tobytes())
-        manifest = (dict(ag_size=20 << 20) if forward == backward else
-                    dict(forward_ag_size=forward << 20, backward_ag_size=backward << 20))
+        raw, layout = raw_buffer(timer_fixture, with_waves=True)
+        put_event(timer_fixture, raw, layout, "AIV_SWIGLU_WAIT", 0, 101000, 102000, core=1, wave=0, flags=0x1106)
+        put_event(timer_fixture, raw, layout, "AIV_FORWARD_STAGE", 0, 102000, 103000, core=1, wave=0, flags=0x1107)
+        put_event(timer_fixture, raw, layout, "AIV_SWIGLU", 0, 103000, 104000, core=1, wave=0)
+        put_event(timer_fixture, raw, layout, "AIV_COMBINE_WAIT", 0, 104000, 105000, core=2, wave=0, flags=0x1108)
+        put_event(timer_fixture, raw, layout, "AIV_COMBINE", 0, 105000, 106000, core=2, wave=0)
+        (source / f"rank_{rank}_forward_time.bin").write_bytes(raw.tobytes())
+        raw, layout = raw_buffer(timer_fixture, phase=1, with_waves=True)
+        put_event(timer_fixture, raw, layout, "AIV_BW_DISPATCH", 0, 107000, 109000, core=2, flags=0x2000)
+        (source / f"rank_{rank}_backward_time.bin").write_bytes(raw.tobytes())
+        manifest = dict(rank=rank, world_size=8, phases=["forward", "backward"])
         (source / f"rank_{rank}_capture.json").write_text(json.dumps(manifest))
 
     timeout = tmp_path / "timeout"
@@ -192,19 +245,17 @@ cp -R "$STUB/raw" timer
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", STUB=str(tmp_path),
                PYTHON=sys.executable, PYTHONPATH=f"{ROOT}/experiments/megamoe/python:{ROOT}")
     script = SCRIPTS / "run_w8a8_ep8_trace.sh"
-    options = ["--forward-ag-size", str(forward), "--backward-ag-size", str(backward)]
-    subprocess.run(["bash", str(script), *options], cwd=tmp_path, env=env, check=True)
+    subprocess.run(["bash", str(script)], cwd=tmp_path, env=env, check=True)
     launch, = (tmp_path / "launches").read_text().splitlines()
     assert "torch.distributed.run --standalone --nproc-per-node=8" in launch
-    assert "--ag-size 20" in launch
-    assert " ".join(options) in launch
+    assert "ag-size" not in launch
     assert "--trace-once --timer --skip precision --warmup 0 --loops 1" in launch
     out, = (tmp_path / "results").iterdir()
-    for phase, marker in (("forward", "AIV_AG_PUT"), ("backward", "AIV_BW_AG_PUT")):
+    for phase, markers in (("forward", ("AIV_GMM1_WAIT", "AIV_GMM2_WAIT", "AIV_COMBINE")),
+                           ("backward", ("AIV_BW_REDISPATCH_X",))):
         events = json.loads((out / f"traces/all_rank_{phase}_trace.json").read_bytes())["traceEvents"]
-        size = forward if phase == "forward" else backward
-        puts = [e["args"] for e in events if marker in e["name"]]
-        assert {e["rank"] for e in puts} == (set(range(8)) if size else set())
-        assert all(e["transfer_bytes"] == size << 20 for e in puts)
+        assert not any("_AG_" in e["name"] for e in events)
+        for marker in markers:
+            assert {e["args"]["rank"] for e in events if marker in e["name"]} == set(range(8))
     subprocess.run(["bash", str(script), "--export-only", str(source)], cwd=tmp_path, env=env, check=True)
     assert (tmp_path / "launches").read_text().splitlines() == [launch]

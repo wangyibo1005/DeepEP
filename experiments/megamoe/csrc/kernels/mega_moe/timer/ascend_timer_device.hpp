@@ -259,21 +259,28 @@ public:
         : timer_(g_coreType == AscendC::AIV ? timer : nullptr)
     {
         if (!timer_) return;
+        // Keep one flag wait per GMM tile in its own existing family. The
+        // extra family then needs at most two MTE2 records per activation
+        // tile on AIV0, or one drain and one slot wait per wave on AIV1.
+        using Stage = MegaMoeTrainTimer::AivStage;
+        if (stage == Stage::AIV_GMM1_WAIT) type_ = MegaMoeTrainTimer::AIV_SWIGLU_WAIT;
+        if (stage == Stage::AIV_GMM2_WAIT) type_ = MegaMoeTrainTimer::AIV_COMBINE_WAIT;
         timer_->SetSlice(expert, row, rows);
         timer_->SetTaskShape(tileM, 256, 0, 0, columns);
         timer_->SetTaskContext(-1, static_cast<uint32_t>(stage));
-        index_ = timer_->BeginPassiveInterval(MegaMoeTrainTimer::AIV_FORWARD_STAGE, n, 256);
+        index_ = timer_->BeginPassiveInterval(type_, n, 256);
     }
     __aicore__ inline void End()
     {
         if (!timer_) return;
-        timer_->EndPassiveInterval(MegaMoeTrainTimer::AIV_FORWARD_STAGE, index_);
+        timer_->EndPassiveInterval(type_, index_);
         timer_ = nullptr;
     }
     __aicore__ inline ~MegaMoeAivStageScope() { End(); }
 
 private:
     MegaMoeTrainTimerDevice* timer_;
+    MegaMoeTrainTimer::DynamicTimingType type_ = MegaMoeTrainTimer::AIV_FORWARD_STAGE;
     int index_ = -1;
 };
 

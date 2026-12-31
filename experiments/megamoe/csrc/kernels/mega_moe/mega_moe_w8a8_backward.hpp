@@ -21,7 +21,6 @@
 #ifdef DEEPEP_MEGAMOE_UDMA
 #include "../mega_moe_urma/mega_moe_combine.hpp"
 #include "common/mega_moe_udma_qp.hpp"
-#include "stage/mega_moe_w8a8_ag.hpp"
 #endif
 #include "stage/mega_moe_shared_bf16.hpp"
 #include "common/mega_moe_replay_peer_range.hpp"
@@ -186,13 +185,6 @@ private:
     __aicore__ inline uint32_t VCores() const
     {
         return GetBlockNum() * 2;
-    }
-    __aicore__ inline uint32_t FenceWorker() const
-    {
-        // Only AIV1 owns a peer-facing job for EP8. All lanes still
-        // participate in the local barriers on both sides of RankFence.
-        if (!a.ag.peers[0]) return VCore();
-        return (VCore() & 1U) ? VCore() / 2U : a.world;
     }
     __aicore__ inline bool WaitDzAtCube(uint32_t expert) const
     {
@@ -399,7 +391,6 @@ private:
     __aicore__ inline void RetireDxWindow(DxPutWindow& window);
     __aicore__ inline void RetireDxPutForPeer(uint32_t peer);
     __aicore__ inline void RetireDxPut();
-    __aicore__ inline void SendStagedDp();
 #endif
     __aicore__ DEEPEP_W8A8_STAGE inline void SendDxRows(uint32_t expert, uint32_t row, uint32_t rows);
     __aicore__ DEEPEP_W8A8_STAGE inline void ComputeDp(uint32_t worker, uint32_t workers, uint32_t* nextRow = nullptr,
@@ -518,11 +509,11 @@ __aicore__ inline void FusedTrain::RankFence(uint32_t phase)
     PipeBarrier<PIPE_ALL>();
     SyncAll<true>();
     {
-        for (uint32_t rank = FenceWorker(); rank < a.world; rank += VCores()) {
+        for (uint32_t rank = VCore(); rank < a.world; rank += VCores()) {
             auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(rank, (uint64_t(phase) * a.world + a.rank) * 64));
             WriteGmByPassDCache(signal, int32_t(a.generation));
         }
-        for (uint32_t rank = FenceWorker(); rank < a.world; rank += VCores()) {
+        for (uint32_t rank = VCore(); rank < a.world; rank += VCores()) {
             auto signal = reinterpret_cast<__gm__ int32_t*>(Peer(a.rank, (uint64_t(phase) * a.world + rank) * 64));
             while (ReadGmByPassDCache(signal) < int32_t(a.generation)) {
             }

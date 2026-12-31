@@ -152,10 +152,6 @@ class SymmBuffer:
     This Beta supports nonempty, same-BS calls and one device operation at a time per buffer.
     Differentiable forwards retain independent states for their backwards.
     W8A8 training defaults to eight ranks per node. Pass the actual count for other layouts.
-    ag_size sets the per-rank input bytes for both EP8 UDMA AllGathers.
-    forward_ag_size and backward_ag_size override individual phases, with a
-    20 MiB default for an unspecified phase. Omitting all three preserves
-    normal training. Zero keeps the reordered pipeline without AG PUTs.
     """
 
     def __init__(
@@ -189,9 +185,6 @@ class SymmBuffer:
         route_weight_before_quant: bool = False,
         variable_token_counts: bool = False,
         backward_dispatch_qp_weights: tuple[int, ...] | Literal["auto"] | None = None,
-        ag_size: int | None = None,
-        forward_ag_size: int | None = None,
-        backward_ag_size: int | None = None,
     ):
         import torch
         import torch.distributed as dist
@@ -236,27 +229,6 @@ class SymmBuffer:
                     udma_stages |= 1 << i
                 elif engine == "mte":
                     udma_stages &= ~(1 << i)
-            if ag_size is not None or forward_ag_size is not None or backward_ag_size is not None:
-                default_size = (20 << 20) if ag_size is None else ag_size
-                if forward_ag_size is None:
-                    forward_ag_size = default_size
-                if backward_ag_size is None:
-                    backward_ag_size = default_size
-                if (
-                    not w8a8_training or size != 8 or ranks_per_node != 8 or num_experts != 64
-                    or num_shared_experts != 1 or shared_precision != "mxfp8" or udma_stages != 0x1F
-                    or save_dispatched_x or dispatch_bf16 or gmm1_save_type == "none"
-                    or (num_max_tokens_per_rank, hidden, num_topk) != (4096, 3584, 8)
-                    or getattr(_extension(), "ep8_ag_version", 0) != 2
-                ):
-                    raise ValueError("ag_size needs local fused EP8 W8A8 training with native X replay and UDMA")
-                minimum = _extension().training_udma_qps() * 512
-                for field, payload in (("ag_size", ag_size), ("forward_ag_size", forward_ag_size),
-                                       ("backward_ag_size", backward_ag_size)):
-                    if payload is not None:
-                        integer(field, payload, 0, (1 << 32) - 1)
-                        if payload and (payload % 512 or payload < minimum):
-                            raise ValueError(f"{field} must be 512-byte aligned with at least 512 bytes per AIV1")
             integer("num_experts", num_experts, 1, 2048 if bf16 else 16384)
             integer("num_max_tokens_per_rank", num_max_tokens_per_rank, 1, 16384 if bf16 else 65536)
             integer("num_topk", num_topk, 1, min(32, num_experts))
@@ -354,8 +326,6 @@ class SymmBuffer:
             udma_stages,
             route_weight_before_quant,
             variable_token_counts,
-            forward_ag_size,
-            backward_ag_size,
         )
         # QP weights can differ by rank. They change local read ownership, not the shared window layout.
         collective_check(group, "configuration", error, config)
@@ -378,12 +348,7 @@ class SymmBuffer:
         elif w8a8_training:
             dimensions = (size, num_experts // size, num_max_tokens_per_rank, num_topk, hidden)
             forward_bytes = ext.w8a8_training_buffer_size(*dimensions, save_dispatched_x and dispatch_bf16)
-            backward_bytes = ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
-            if forward_ag_size is not None:
-                # Zero payload still reserves that phase's control and staging space.
-                forward_bytes += ext.ag_reserve_bytes(forward_ag_size)
-                backward_bytes += ext.ag_reserve_bytes(backward_ag_size)
-            capacity = forward_bytes + backward_bytes
+            capacity = forward_bytes + ext.w8a8_backward_buffer_size(*dimensions, not save_dispatched_x)
         else:
             if not getattr(ext, "quantized_enabled", True):
                 raise RuntimeError("Install a wheel built with DEEPEP_BUILD_MEGAMOE=ON")
@@ -416,9 +381,6 @@ class SymmBuffer:
         self.dispatch_bf16 = dispatch_bf16
         self._udma_stages = udma_stages
         self._backward_dispatch_qp_weights = qp_weights
-        self.forward_ag_size = forward_ag_size
-        self.backward_ag_size = backward_ag_size
-        self.ag_size = forward_ag_size if forward_ag_size == backward_ag_size else None
         self.save_dispatched_x = save_dispatched_x
         self.dispatch_rebuilder = None
         self.need_grad, self.gmm1_save_type = need_grad, gmm1_save_type
@@ -561,7 +523,6 @@ class SymmBuffer:
             self._w8a8_forward_bytes,
             w8a8_training=True,
             max_recv_tokens=self.max_recv_tokens or 0,
-            **({"ag_size": self.forward_ag_size} if self.forward_ag_size is not None else {}),
         )
         self._plan_bs = bs
         self._plan_key = key
@@ -575,8 +536,6 @@ class SymmBuffer:
             error = None
             try:
                 topology = {}
-                if self.backward_ag_size is not None:
-                    topology["ag_size"] = self.backward_ag_size
                 if self._backward_dispatch_qp_weights:
                     topology["dispatch_qp_weights"] = self._backward_dispatch_qp_weights
                 plan = ext.W8A8BackwardPlan(

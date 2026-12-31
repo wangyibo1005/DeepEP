@@ -26,7 +26,6 @@
 #include "../common/mega_moe_gmm_common.hpp"
 #include "mega_moe_shared_bf16.hpp"
 
-
 namespace MegaMoeImpl {
 
 using namespace AscendC;
@@ -838,7 +837,8 @@ __aicore__ inline void Gmm1Aiv0PrologueA8W4(BlockPrologue& blockPrologue, Schedu
     }
 }
 
-__aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32_t expertIdx, uint32_t loopIdx)
+__aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32_t expertIdx, uint32_t loopIdx,
+                                          uint32_t m, uint32_t n, uint32_t rows, uint32_t cols)
 {
     __gm__ int32_t* statusAddr = gmmAddrInfo.gmm1TileStatus + static_cast<uint64_t>(loopIdx) * INT_CACHELINE;
     int32_t roundTag = static_cast<int32_t>(expertIdx + 1);
@@ -847,6 +847,11 @@ __aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32
         }
     }
     AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU_WAIT);
+#ifdef DEEPEP_MEGAMOE_TIMER
+    // Shared tiles above are productive work. Only time the remaining flag wait.
+    MegaMoeAivStageScope ready(gmmAddrInfo.trainingTimer, MegaMoeTrainTimer::AivStage::AIV_GMM1_WAIT,
+                               expertIdx, gmmAddrInfo.trainingRowInExpert + m, rows, n, cols);
+#endif
     WaitUntilGmFlagEquals(statusAddr, roundTag);
 }
 
@@ -864,7 +869,8 @@ __aicore__ inline void Gmm1Aiv0PrefetchEpilogueGeneric(WorkSet& workSet, const P
         auto actualShape = workSet.scheduler.GetBlockShape(blockCoord);
         uint32_t mLoc = Get<M_VALUE>(blockCoord);
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
-        WaitGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx);
+        WaitGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx, mLoc, nLoc,
+                           Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
         if constexpr (IsGmm1Interleaved) {
             Gmm1Aiv0PrefetchInterleavedEpilogueTileGeneric<MakeLayoutC, ElementC, IsWaveFlagGrained>(
                 config, workSet.gmC, workSet.metaInfoGm, activationQuantOp, gmmAddrInfo, expertBeforeCnt, actualShape,
@@ -1006,7 +1012,8 @@ __aicore__ inline void Gmm1Aiv1PrefetchEpilogueA8W4(WorkSet& workSet, const Para
         uint32_t nLoc = Get<N_VALUE>(blockCoord);
         AscendTimerTileScope tileTimer(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU, mLoc, nLoc,
                                        Get<M_VALUE>(actualShape), Config::GMM1_TILE_N);
-        WaitGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx);
+        WaitGmm1TileStatus(gmmAddrInfo, expertIdx, loopIdx, mLoc, nLoc,
+                           Get<M_VALUE>(actualShape), Get<N_VALUE>(actualShape));
         Gmm1Aiv1PrefetchEpilogueTileA8W4<ElementC, MakeLayoutC, IsWaveFlagGrained>(
             activationQuantOp, workSet.gmC, workSet.metaInfoGm, gmmAddrInfo, config, actualShape, mLoc, nLoc,
             expertBeforeCnt);

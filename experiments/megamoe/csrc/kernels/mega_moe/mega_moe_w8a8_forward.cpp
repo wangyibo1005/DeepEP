@@ -39,7 +39,7 @@ __schedmode__(1) __global__
                                          GM_ADDR workspace, GM_ADDR dispatch, GM_ADDR scales,
                                          GM_ADDR routes, GM_ADDR gateUp, GM_ADDR staging,
                                          MegaMoeTilingData tiling, uint64_t ffts_addr, GM_ADDR timerAddr,
-                                         MegaMoeImpl::SharedBF16Args shared, MegaMoeImpl::AgArgs ag)
+                                         MegaMoeImpl::SharedBF16Args shared)
 {
 #if defined(__NPU_DEVICE__)
     InitSocState();
@@ -54,11 +54,6 @@ __schedmode__(1) __global__
             workspace, &tiling, nullptr);
     op.BindTrainingState(dispatch, scales, routes, gateUp, staging);
     op.SetTrainingTimer(timer.Enabled() ? &timer : nullptr);
-#ifdef DEEPEP_MEGAMOE_UDMA
-    if constexpr (g_coreType == AIV) {
-        if (ag.peers[0]) op.BindAg(&ag);
-    }
-#endif
     op.ProcessWithSharedExpert(shared);
     timer.End(MegaMoeTrainTimer::KERNEL_TIMING);
     timer.FlushDynamicCounts();
@@ -73,20 +68,19 @@ extern "C" __attribute__((visibility("default"))) void DEEPEP_FWD_ENTRY(
     uint32_t block_dim, uint32_t ub_bytes, void* stream, uint8_t* context, uint8_t* x, uint8_t* ids, uint8_t* p,
     uint8_t* w1, uint8_t* w2, uint8_t* s1, uint8_t* s2, uint8_t* y, uint8_t* counts, uint8_t* workspace,
     uint8_t* dispatch, uint8_t* scales, uint8_t* routes, uint8_t* gate_up, uint8_t* staging, const uint8_t* tiling_host,
-    uint64_t ffts_addr, uint8_t* timer, const MegaMoeImpl::SharedBF16Args* shared,
-    const MegaMoeImpl::AgArgs* ag)
+    uint64_t ffts_addr, uint8_t* timer, const MegaMoeImpl::SharedBF16Args* shared)
 {
 #if defined(DEEPEP_W8A8_FWD_SHARED) && !DEEPEP_W8A8_FWD_SHARED
     // Use the original device predicate. shared->output alone does not imply a fused shared MLP.
     if (shared->f != 0) {
         mega_moe_w8a8_training_forward_shared_do(block_dim, ub_bytes, stream, context, x, ids, p, w1, w2, s1, s2,
                                                  y, counts, workspace, dispatch, scales, routes, gate_up, staging,
-                                                 tiling_host, ffts_addr, timer, shared, ag);
+                                                 tiling_host, ffts_addr, timer, shared);
         return;
     }
 #endif
     const auto& tiling = *reinterpret_cast<const MegaMoeTilingData*>(tiling_host);
     DEEPEP_FWD_KERNEL<<<block_dim, ub_bytes, stream>>>(context, x, ids, p, w1, w2, s1, s2, y, counts,
                                                        workspace, dispatch, scales, routes, gate_up,
-                                                       staging, tiling, ffts_addr, timer, *shared, *ag);
+                                                       staging, tiling, ffts_addr, timer, *shared);
 }
