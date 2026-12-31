@@ -1393,6 +1393,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         }
         if (HasSavedGateUp(a.saveMode)) PrepareWavePlans();
         const uint32_t worker = VCore() / 2;
+        const uint32_t workers = static_cast<uint32_t>(GetBlockNum());
         const bool sender = VCore() % 2U != 0;
         if (sender) {
             if (replayBeforeDispatch) {
@@ -1417,7 +1418,7 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
                 // Finish every X GET before posting any AG. This also publishes
                 // REPLAY_READY for empty experts and lanes without gradient work.
                 ReplayBeforeDispatch();
-                MegaMoeImpl::AgSender ag{a.ag, worker, GetBlockNum(), BackwardUdmaQueue(), timer_};
+                MegaMoeImpl::AgSender ag{a.ag, worker, workers, BackwardUdmaQueue(), timer_};
                 ag.Issue();
             }
 #endif
@@ -1441,7 +1442,6 @@ __aicore__ inline void FusedTrain::BackwardPipeline()
         const bool splitDxAndDp = HasSavedGateUp(a.saveMode);
         const bool dxLane = OwnsDxCombine();
         constexpr uint32_t batch = 8U;
-        const uint32_t workers = GetBlockNum();
         const uint32_t stride = workers * batch;
         const bool fitsDpBatch = a.ffn % 256U == 0U && a.ffn <= (65536U - 4096U) / (batch * sizeof(float));
         // At larger EP the dX lane can carry more remote traffic during this interval.

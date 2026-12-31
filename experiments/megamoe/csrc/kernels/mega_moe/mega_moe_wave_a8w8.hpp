@@ -984,13 +984,12 @@ __aicore__ inline void MegaMoeA8W8Wave<TemplateMegaMoeA8W8WaveTypeFunc>::Dispatc
         // No circular scratch in this plan. Keep all waves in their canonical
         // storage so no producer waits for the deferred Combine to free a slot.
         if (trainingTimer_) trainingTimer_->SetWave(MegaMoeTrainTimerSchema::NO_WAVE);
-        const uint32_t owner = GetBlockIdx() / 2U;
-        AgSender ag{*ag_, owner, GetBlockNum(), ForwardUdmaQueueForOwner(params_, owner), trainingTimer_};
+        AgSender ag{*ag_, blockIdx_, blockNum_, ForwardUdmaQueueForOwner(params_, blockIdx_), trainingTimer_};
         ag.Issue();
         {
             MegaMoeAivStageScope wait(trainingTimer_, MegaMoeTrainTimer::AivStage::AIV_AG_COMPUTE_WAIT);
             uint64_t base = 0;
-            uint32_t tile = owner;
+            uint32_t tile = blockIdx_;
             for (uint32_t e = 0; e < moeExpertPerRank_; ++e) {
                 const uint32_t rows = GetExpertTokenCountFromWorkspace(params_.workspaceInfo.expertRevTokenNumsPtr,
                                                                        countWorkspace_, moeExpertPerRank_, e);
