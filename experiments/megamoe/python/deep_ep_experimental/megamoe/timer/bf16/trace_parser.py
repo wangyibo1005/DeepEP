@@ -32,6 +32,7 @@ _BACKWARD_TASK_NAMES = {
     ("AIV_BW_COMBINE", 0x4233): "AIV_BW_COMBINE_MTE",
     ("AIV_BW_DP_SEND", 0x4301): "AIV_BW_AG_MIDDLE",
     ("AIV_BW_DP_SEND", 0x4302): "AIV_BW_AG_TAIL",
+    ("AIV_BW_DP_SEND", 0x4303): "AIV_BW_DP_UDMA",
 }
 
 
@@ -118,7 +119,16 @@ def decode(path, rank):
                     )
                 if name in ("AIC_SYNC_WAIT", "AIV_SYNC_WAIT"):
                     task = {}
-            if phase == "forward" and "AIV_FORWARD_STAGE" in dynamic_names and name in (
+            if name == "AIV_FORWARD_STAGE" and 0x1120 <= task.get("task_flags", 0) <= 0x1124:
+                name = p.AIV_FORWARD_STAGES[task["task_flags"]]
+                if phase == "backward":
+                    name = name.replace("AIV_AG_", "AIV_BW_AG_")
+                if task["task_flags"] in (0x1121, 0x1122):
+                    task = dict(peer_rank=task["peer_rank"], offset_bytes=task["row_start"],
+                                transfer_bytes=task["n_count"], timing="submission" if name.endswith("PUT") else "quiet")
+                else:
+                    task = {}
+            elif phase == "forward" and "AIV_FORWARD_STAGE" in dynamic_names and name in (
                 "AIV_FORWARD_STAGE", "AIV_SWIGLU_WAIT", "AIV_COMBINE_WAIT"
             ):
                 stage = p.AIV_FORWARD_STAGES.get(task.get("task_flags"))
@@ -151,7 +161,9 @@ def decode(path, rank):
             if name == "AIV_BW_DISPATCH" and task.get("task_flags") == 0x2000:
                 name = "AIV_BW_REDISPATCH_X"
             name = _BACKWARD_TASK_NAMES.get((name, task.get("task_flags")), name)
-            if name.startswith("AIV_BW_AG_"):
+            if name == "AIV_BW_DP_UDMA":
+                task = dict(route_rows=task["row_count"])
+            if name in ("AIV_BW_AG_MIDDLE", "AIV_BW_AG_TAIL"):
                 ordinal = task["row_start"]
                 task = dict(coordinate_system="ag_tile", tile_index=ordinal, fragment=ordinal // 7,
                             tile_bytes=task["n_count"], peer_rank=task["peer_rank"], timing="mte_completion",
@@ -409,6 +421,7 @@ def backward_events(detail, *, include_wait=False):
     """Show consecutive expert work as a stage and keep Wave work on its measured tiles."""
     # ReduceAndRouteTopkGrad records one outer interval per AIV. Its per-peer
     # sends are available with their original timestamps in the detail trace.
+    staged_dp = any(e["args"]["event_family"] == "AIV_BW_DP_UDMA" for e in detail)
     dp_stages = {e["args"]["core_id"]: e["args"] for e in detail if e["args"]["event_family"] == "AIV_BW_DP_REDUCE"}
     parents = {
         "AIC_BW_SHARED_DHP": "AIC_BW_SHARED_INPUTS",
@@ -438,7 +451,9 @@ def backward_events(detail, *, include_wait=False):
         wave = args.get("wave_id", -1)
         expert = args.get("expert_id", -1)
         early = family == "AIC_BW_DW2" and wave >= 0
-        label = "AIV_BW_DP_REDUCE_SEND" if family == "AIV_BW_DP_REDUCE" else family + ("_EARLY" if early else "")
+        label = family + ("_EARLY" if early else "")
+        if family == "AIV_BW_DP_REDUCE" and not staged_dp:
+            label += "_SEND"
         if expert >= 0:
             label += f"_E{expert}"
         if wave >= 0:
@@ -498,6 +513,52 @@ def write_trace(path, events):
     path.write_text(json.dumps({"displayTimeUnit": "ns", "traceEvents": events}, ensure_ascii=False), encoding="utf-8")
 
 
+def validate_udma_ag(rank, events, info, size):
+    """Check coverage and order on this rank only. Raw clock origins differ across ranks."""
+    workers = info["lanes"] // 3
+    prefix = "AIV_AG_" if info["phase"] == "forward" else "AIV_BW_AG_"
+    owners = defaultdict(list)
+    for event in events:
+        if event["name"] == "AIV_BW_COMBINE_MTE":
+            raise ValueError(f"rank={rank}: unexpected remote MTE Combine")
+        if event["name"].startswith(prefix):
+            if event["core_type"] != "AIV" or event["sub_id"] != 1:
+                raise ValueError(f"rank={rank}: unexpected AG sender on core {event['core_id']}")
+            owners[event["group_id"]].append(event)
+    if set(owners) != set(range(workers)):
+        raise ValueError(f"rank={rank}: missing AG owners")
+    issued, completed = [], []
+    for owner, stages in owners.items():
+        stages.sort(key=lambda e: e["start_cycle"])
+        peers = [(rank + 1 + (owner + step) % 7) % 8 for step in range(7)] if size else []
+        names = ["READY_WAIT", *(["PUT"] * len(peers)), "COMPUTE_WAIT",
+                 *(["WAIT"] * len(peers)), "BARRIER_WAIT"]
+        if [e["name"] for e in stages] != [prefix + name for name in names]:
+            raise ValueError(f"rank={rank} owner={owner}: invalid AG stage order")
+        begin = size // 512 * owner // workers * 512
+        end = size // 512 * (owner + 1) // workers * 512
+        for suffix in ("PUT", "WAIT"):
+            actual = [e["task"] for e in stages if e["name"] == prefix + suffix]
+            if [(t["peer_rank"], t["offset_bytes"], t["transfer_bytes"]) for t in actual] != [
+                (peer, begin, end - begin) for peer in peers
+            ]:
+                raise ValueError(f"rank={rank} owner={owner}: invalid AG {suffix} coverage")
+        issued.append(stages[1]["start_cycle"])
+        # A fast lane can leave the fence before the other lanes record
+        # their fence end. Each must have entered it after its last quiet.
+        completed.append(stages[-1]["start_cycle"])
+    dispatch = [e["end_cycle"] for e in events if e["name"] in ("AIV_DISPATCH", "AIV_BW_DISPATCH")
+                or e["name"].startswith("AIV_BW_REDISPATCH_X")]
+    if dispatch and max(dispatch) > min(issued):
+        raise ValueError(f"rank={rank}: AG started before Dispatch or Redispatch completed")
+    combine = [e["start_cycle"] for e in events if e["name"] in (
+        "AIV_COMBINE", "AIV_BW_COMBINE_PUT", "AIV_BW_COMBINE_LOCAL", "AIV_BW_COMBINE_MTE", "AIV_BW_DP_UDMA"
+    )]
+    if combine and min(combine) < max(completed):
+        raise ValueError(f"rank={rank}: Combine started before all AIV1s retired AG")
+
+
+# Pre-v2 captures may still carry per-site counts and a separate retirement record.
 def validate_ag_capture(rank, puts, counts):
     if len(counts) != 5 or any(not 0 <= n <= 28 for n in counts):
         raise ValueError(f"rank={rank}: invalid AG tile_counts")
@@ -533,7 +594,11 @@ def export_rank(directory, rank, *, include_wait=False, output_dir=None):
             if info["phase"] != phase:
                 raise ValueError(f"{path}: phase does not match filename")
             manifest = directory / f"rank_{rank}_capture.json"
-            metadata = json.loads(manifest.read_bytes()).get(f"{phase}_ag") if manifest.is_file() else None
+            capture = json.loads(manifest.read_bytes()) if manifest.is_file() else {}
+            ag_size = capture.get(f"{phase}_ag_size", capture.get("ag_size"))
+            if ag_size is not None:
+                validate_udma_ag(rank, events, info, ag_size)
+            metadata = capture.get(f"{phase}_ag")
             if phase == "backward" and metadata:
                 validate_backward_ag_capture(rank, events, metadata["tile_counts"])
             if phase == "forward":

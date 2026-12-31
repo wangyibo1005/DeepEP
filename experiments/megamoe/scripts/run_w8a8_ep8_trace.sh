@@ -11,28 +11,31 @@ py=$("${PYTHON:-python3}" -c 'import sys; print(sys.executable)')
 preview=0
 build=0
 mode=run
-sites=1,2,3,4,5
-bwd=both
-fwd_limit=7
-bwd_limit=64
+# Per-rank MiB. Blank overrides inherit ag_size, including when set via --ag-size.
+ag_size=20
+forward_ag_size=
+backward_ag_size=
 while (( $# )); do
     case "$1" in
         --build) build=1 ;;
         --dry-run) preview=1 ;;
-        --forward-ag) sites=${2:?Expected off or a list of sites 1..5}; shift ;;
-        --backward-ag) bwd=${2:?Expected off, middle, tail or both}; shift ;;
-        --forward-ag-limit) fwd_limit=${2:?Expected a limit in 1..28}; shift ;;
-        --backward-ag-limit) bwd_limit=${2:?Expected a limit in 1..64}; shift ;;
+        --ag-size|--ag_size) ag_size=${2:?Expected per-rank MiB}; shift ;;
+        --forward-ag-size|--forward_ag_size) forward_ag_size=${2:?Expected forward MiB}; shift ;;
+        --backward-ag-size|--backward_ag_size) backward_ag_size=${2:?Expected backward MiB}; shift ;;
         --export-only) mode=--export-only; timer=$(cd "${2:?Expected a Timer directory}" && pwd); shift ;;
         -h|--help)
-            echo "Usage: bash $0 [--build] [--dry-run] [--forward-ag 1,2,3,4,5|off] [--backward-ag both|middle|tail|off]"
-            echo "       [--forward-ag-limit 1..28] [--backward-ag-limit 1..64]"
+            echo "Usage: bash $0 [--build] [--dry-run] [--ag-size MiB]"
+            echo "          [--forward-ag-size MiB] [--backward-ag-size MiB]"
+            echo "Per-rank input. Each direction overrides --ag-size (default 20 MiB)."
+            echo "Use 0 to keep that direction's schedule without AG data."
             echo "       bash $0 --export-only TIMER_DIRECTORY"
             exit 0 ;;
         *) echo "Unknown option: $1. See --help." >&2; exit 2 ;;
     esac
     shift
 done
+forward_ag_size=${forward_ag_size:-$ag_size}
+backward_ag_size=${backward_ag_size:-$ag_size}
 unset ASCEND_LAUNCH_BLOCKING
 args=(
     --seq 4096 --hidden 3584 --ffn 1792 --topk 8 --expert-per-rank 8
@@ -42,8 +45,7 @@ args=(
     --weight-grad-dtype fp32 --weight-grad-out --no-save-dispatched-x
     --save-gmm1-output bf16 --shared-gmm1-save-type bf16 --swiglu-limit 10
     --trace-once --timer --skip precision --warmup 0 --loops 1
-    --forward-ag "$sites" --forward-ag-limit "$fwd_limit"
-    --backward-ag "$bwd" --backward-ag-limit "$bwd_limit"
+    --ag-size "$ag_size" --forward-ag-size "$forward_ag_size" --backward-ag-size "$backward_ag_size"
 )
 if [[ $preview == 1 ]]; then
     "$py" -B -c 'from experiments.megamoe.tests.w8a8.run_training import arguments; print(arguments())' \
@@ -80,14 +82,14 @@ from deep_ep_experimental.megamoe import _C
 
 if bool(_C.timer_enabled) != ("--timer" in sys.argv) or not getattr(_C, "w8a8_training_enabled", True):
     raise RuntimeError("Rebuild the W8A8 training wheel with the requested Timer setting using --build")
-if getattr(_C, "ep8_ag_version", 0) != 1:
-    raise RuntimeError("Rebuild the unified W8A8 AG wheel using --build")
+if getattr(_C, "ep8_ag_version", 0) != 2:
+    raise RuntimeError("Rebuild the EP8 UDMA AllGather wheel using --build")
 if torch.npu.device_count() != 8:
     raise RuntimeError("Expected 8 visible NPUs")
 sys.argv.pop(0)
 runpy.run_path(sys.argv[0], run_name="__main__")
 PY
-    echo "EP8 single trace, forward sites=$sites, backward windows=$bwd"
+    echo "EP8 UDMA AllGather per rank, forward=$forward_ag_size MiB, backward=$backward_ag_size MiB"
     timeout --kill-after=30s "${EP8_AG_TIMEOUT_S:-1800}s" \
         "$py" -m torch.distributed.run --standalone --nproc-per-node=8 \
         worker.py "$train" "${args[@]}" --output "$out" 2>&1 | tee run.log

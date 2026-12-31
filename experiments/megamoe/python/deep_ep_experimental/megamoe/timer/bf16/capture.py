@@ -15,7 +15,6 @@ class TimerCapture:
         self.enabled = enabled
         self.forward = None
         self.backward = None
-        self.tile_counts = self.ag_retire_cycles = self.backward_tile_counts = None
         self._claimed = False
         self._backward_started = False
 
@@ -57,16 +56,16 @@ class TimerCapture:
         directory.mkdir(parents=True, exist_ok=True)
         rank = self.op._runtime.rank
         manifest = dict(rank=rank, world_size=self.op._runtime.world_size, phases=[], libraries={})
+        if getattr(self.op, "forward_ag_size", None) is not None:
+            manifest["forward_ag_size"] = self.op.forward_ag_size
+            manifest["backward_ag_size"] = self.op.backward_ag_size
+        if getattr(self.op, "ag_size", None) is not None:
+            manifest["ag_size"] = self.op.ag_size
         for name, tensor in (("forward", self.forward), ("backward", self.backward)):
             if tensor is not None:
                 values = tensor.detach().cpu().contiguous().numpy().astype("<i8", copy=False)
                 values.tofile(directory / f"rank_{rank}_{name}_time.bin")
                 manifest["phases"].append(name)
-        if self.tile_counts is not None:
-            manifest["forward_ag"] = dict(tile_counts=self.tile_counts.cpu().tolist(),
-                                          retire_cycles=self.ag_retire_cycles.cpu().tolist())
-        if self.backward_tile_counts is not None:
-            manifest["backward_ag"] = dict(tile_counts=self.backward_tile_counts.cpu().tolist())
         native = Path(_C.__file__)
         for name, path in (("host", native), ("device", native.with_name("libmegamoe_kernel.so"))):
             manifest["libraries"][name] = dict(path=str(path), sha256=hashlib.sha256(path.read_bytes()).hexdigest())

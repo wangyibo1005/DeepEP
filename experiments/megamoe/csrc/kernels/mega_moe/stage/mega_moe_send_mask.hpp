@@ -7,6 +7,10 @@
 #include "../common/mega_moe_utils.hpp"
 #include "mega_moe_route_compact.hpp"
 #include "../timer/ascend_timer_device.hpp"
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
+#include "../common/mega_moe_w8a8_ag.hpp"
+#include "../../mega_moe_urma/mega_moe_combine.hpp"
+#endif
 
 namespace MegaMoeImpl {
 
@@ -20,9 +24,13 @@ struct SendMaskConfig {
     uint64_t railTopkIdsSlotBytes;
     uint32_t serverNum;
     MegaMoeSendMaskBufferConfig bufferConfig;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
+    uint64_t routeStage = 0;
+    uint32_t routeQp = 0;
+#endif
 };
 
-// 装配 MTE 路径唯一的 compact route 发送配置。
+// 装配 compact route 发送配置。
 __aicore__ inline SendMaskConfig CreateSendMaskConfig(const Params& params, uint32_t aivCoreIdx)
 {
     uint64_t routeIndexWinOffset =
@@ -52,7 +60,7 @@ struct SendMaskScratch {
     LocalTensor<int32_t> sendCntAccTensor;
 };
 
-// MTE Wave：把当前 route batch 中命中某专家的全局 topkIndex 压紧后直接写入对端槽。
+// 压紧命中专家的全局 topkIndex。EP8 AG 模式的远端索引先写本地暂存区。
 // 每个 slot 只保存 index；raw count 在所有 ring 写完成后由 PublishExpertCounts 独立发布。
 __aicore__ inline void GatherAndSendExpertCompactRouteBatch(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
                                                             const SendMaskConfig& config, SendMaskScratch& scratch,
@@ -117,13 +125,40 @@ __aicore__ inline void GatherAndSendExpertCompactRouteBatch(const MoeStageCommon
                                                        static_cast<int32_t>(common.rankId)) *
                                      config.routeIndexAlignSize +
                                  static_cast<uint64_t>(previousCount) * sizeof(int32_t);
-            dstRouteIndexGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(winRankAddr[dstRank] + dstOffset));
+            auto* dst = winRankAddr[dstRank] + dstOffset;
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
+            if (config.routeStage && dstRank != static_cast<int32_t>(common.rankId)) {
+                dstRouteIndexGm.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
+                dst = reinterpret_cast<GM_ADDR>(config.routeStage + uint64_t(globalExpertId) * kAgRouteStride) +
+                      uint64_t(previousCount) * sizeof(int32_t);
+            }
+#endif
+            dstRouteIndexGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(dst));
             DataCopyPad(dstRouteIndexGm, tokValidIndexTensor,
                         {1U, static_cast<uint32_t>(copiedCount * sizeof(int32_t)), 0U, 0U, 0U});
         }
         SetFlag<AscendC::HardEvent::MTE3_V>(eventId);
     }
 }
+
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
+// A route is consumed only after its tagged count arrives. Quiet the
+// complete index vector first, including all batches accumulated in GM.
+__aicore__ inline void PublishUdmaRoute(const SendMaskConfig& config, GM_ADDR window, uint32_t globalExpert,
+                                        uint32_t destination, uint32_t slot, int32_t taggedCount)
+{
+    auto* src = reinterpret_cast<GM_ADDR>(config.routeStage + uint64_t(globalExpert) * kAgRouteStride);
+    const uint32_t rows = uint32_t(taggedCount) & 0x00ffffffU;
+    if (rows) {
+        auto* dst = window + config.routeIndexWinOffset + uint64_t(slot) * config.routeIndexAlignSize;
+        MegaMoeUrma::PutSpan(dst, src, rows * sizeof(int32_t), destination, config.routeQp);
+    }
+    auto* count = src + kAgRouteBytes;
+    WriteGmByPassDCache(reinterpret_cast<__gm__ int32_t*>(count), taggedCount);
+    MegaMoeUrma::PutSpan(window + config.expertCountWinOffset + slot * sizeof(int32_t), count,
+                          sizeof(int32_t), destination, config.routeQp);
+}
+#endif
 
 // 将本核连续专家区间的 raw count 发布到各目标 rank 的 [localExpert][sourceRank] 表。
 __aicore__ inline void PublishExpertCounts(const MoeStageCommonConfig& common, GM_ADDR* winRankAddr,
@@ -162,6 +197,17 @@ __aicore__ inline void PublishExpertCounts(const MoeStageCommonConfig& common, G
 
         uint64_t dstOffset = config.expertCountWinOffset +
                              static_cast<uint64_t>(localExpertBegin * worldSize + sourceRank) * sizeof(int32_t);
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
+        if (config.routeStage && dstRank != sourceRank) {
+            for (int32_t i = 0; i < segmentExpertCount; ++i) {
+                const uint32_t slot = (localExpertBegin + i) * worldSize + sourceRank;
+                PublishUdmaRoute(config, winRankAddr[sourceRank], globalExpertId + i, dstRank, slot,
+                                 scratch.sendCntAccTensor.GetValue(ownedOffset + i));
+            }
+            ownedOffset += segmentExpertCount;
+            continue;
+        }
+#endif
         dstCountGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(winRankAddr[dstRank] + dstOffset));
         DataCopyExtParams countCopyParams{
             static_cast<uint16_t>(segmentExpertCount), static_cast<uint32_t>(sizeof(int32_t)), 0,
@@ -227,6 +273,9 @@ __aicore__ inline void GatherAndSendExpertCompactRoutesDirect(const AivJobContex
     for (int32_t bufferIdx = 0; bufferIdx < bufferConfig.bufferCount; ++bufferIdx) {
         WaitFlag<AscendC::HardEvent::MTE3_V>(static_cast<TEventID>(bufferIdx));
     }
+#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
+    if (config.routeStage) SyncFuncStatic<AscendC::HardEvent::MTE3_S, SYNC_EVENT_ID3>();
+#endif
     __gm__ int32_t* launchCountSlot =
         reinterpret_cast<__gm__ int32_t*>(params.peermemInfo.rankSyncInWorldPtr + RANK_SYNC_COUNTER_OFFSET_BYTES +
                                           static_cast<uint64_t>(GetBlockIdx()) * RANK_SYNC_COUNTER_SLOT_BYTES);

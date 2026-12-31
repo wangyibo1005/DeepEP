@@ -1,46 +1,59 @@
-# EP8 单次打点中的核内分片
+# EP8 W8A8 算子内 UDMA AllGather
 
-在仓库根目录按[安装说明](README-w8a8-ep8-trace.md)准备环境。第一次使用核内分片版本时加 `--build`，以后使用同一份 wheel 就能直接跑。每条命令独立执行一对前后向。
+[启动脚本](run_w8a8_ep8_trace.sh) 每次执行一轮前向和反向，各做一次算子内 AllGather（AG）。没有额外通信流、HCCL AllGather 或独立的收尾 kernel。AG 用独立的确定性测试数据，不修改专家输入。首次安装、清华源下载依赖和 SHMEM 配置见[打点指南](README-w8a8-ep8-trace.md)。
+
+## 在 8 卡机器上运行
+
+在仓库根目录加载 CANN 环境。首次切换到分方向参数时用 `--build` 更新 wheel。之后只调整通信量时直接运行即可。如果 Python 缺少 SSL，构建前按打点指南准备本地 wheel 并设置 `PIP_NO_INDEX` 和 `PIP_FIND_LINKS`。
 
 ```bash
 RUN=experiments/megamoe/scripts/run_w8a8_ep8_trace.sh
-
-# 默认前向 S1–S5、反向 middle 和 tail 都可以发送
-bash "$RUN"
-
-# 可选，只允许前向 S2、S5 和反向尾段发送
-bash "$RUN" --forward-ag 2,5 --forward-ag-limit 7 --backward-ag tail --backward-ag-limit 16
-
-# 可选，关闭两侧的额外传输，保留 MegaMoE 自身的通信和打点
-bash "$RUN" --forward-ag off --backward-ag off
+# 首次更新并运行，每卡前向 10 MiB，反向 30 MiB
+bash "$RUN" --build --forward-ag-size 10 --backward-ag-size 30
+# 只在前向传 10 MiB，反向保留相同流水
+bash "$RUN" --forward-ag-size 10 --backward-ag-size 0
+# 只在反向传 30 MiB
+bash "$RUN" --forward-ag-size 0 --backward-ag-size 30
+# 前后向同时关闭 AG 数据传输
+bash "$RUN" --ag-size 0
 ```
 
-`--forward-ag` 接受逗号分隔的 1–5 或 `off`。`--backward-ag` 接受 `both`、`middle`、`tail` 或 `off`。不带参数时会在可用窗口中发送独立测试数据，每片 16 KiB。没有单独的 HCCL AllGather 调用或通信流。每次 torchrun 默认限时 1800 秒，可通过 `EP8_AG_TIMEOUT_S` 调整。
+- `--forward-ag-size` 和 `--backward-ag-size` 分别指定**每卡输入的整数 MiB 数**。未指定的方向沿用 `--ag-size`，默认 20。分方向设置优先，参数顺序不影响结果。也可以在脚本开头直接设置 `forward_ag_size` 和 `backward_ag_size`，留空表示沿用公共值。加 `--dry-run` 可在不占卡的情况下检查参数。
+- 0 保留该方向的流水重排、计算依赖和前后两次屏障，跳过 AG 数据的 PUT 与 quiet。适合对照新增通信的开销，无法衡量重排本身的代价。
+- Python 的 `SymmBuffer(forward_ag_size=10 << 20, backward_ag_size=30 << 20)` 以字节为单位。仍可用 `ag_size` 同时设置两侧。正数需要 512 字节对齐，每个 AIV1 至少 512 字节。通用接口省略全部三个参数时沿用原流水。实验配置限定为单机 EP8、融合共享专家、原生 X 重传和全 UDMA 的 W8A8 训练，形状及保存方式按启动脚本设置。
+- 每卡输入 20 MiB 时，每个方向分别向 7 个对端写入 140 MiB，本卡连同自己的数据得到 160 MiB。两个方向使用独立的对称空间，各含控制区并向上按 2 MiB 对齐，默认每卡额外预留 324 MiB 对称空间。还需要原有训练工作区及反向 dP 暂存空间。
 
-## 实际的发送和同步
+## 核内顺序
 
-| 方向 | 发起核 | 传输和完成条件 | 打点 |
-|---|---|---|---|
-| 前向 | group 0 的 AIV0、AIV1 | 两条额外 UDMA QP。等待主依赖时异步 PUT，前向主核结束后同流的 `mega_moe_ag_retire` 仅对已触及的对端和 QP 做 quiet | `AIV_AG_PUT_S1` 到 `S5` 仅表示提交耗时，`AIV_AG_RETIRE` 表示完成检查 |
-| 反向 | group 0 的 AIV1 | 使用 SHMEM 映射的对端地址。MTE2 从本地 GM 搬到 UB，MTE3 写入对端 GM，收到 MTE3 到 Scalar 的完成信号后计数 | `AIV_BW_AG_MIDDLE`、`AIV_BW_AG_TAIL` 包含本核搬运和完成等待 |
+| 方向 | 开始 AG 前 | AG 在途期间 | AG 完成后 |
+| --- | --- | --- | --- |
+| 前向 | 完成所有 wave 的 Dispatch | AIC 和 AIV0 继续 GMM 与激活，AIV1 检查 GMM2 结果就绪 | AIV1 集中做所有 wave 的 Combine |
+| 反向 | 完成 dY Dispatch 和全部专家的 X Redispatch | 保留梯度流水，AIV1 也参与梯度计算，检查 dX 就绪 | AIV1 集中回传 dX，等本地 dP 就绪后回传远端 dP |
 
-每次都由发送端单边写入指定远端槽位，接收端无需启动匹配的 recv。每卡依次发给其余 7 张卡，再开始下一片。各核可以提前停止，未完成的对端不会补发。各卡写完 Timer 文件后通过 TCPStore 屏障同步，再读取 8 份计数并校验接收区。分片只覆盖 AllGather 的数据分发过程，不能直接当作完整的集合通信输出。
+所有 group 的 AIV1 按字节偏移分担同一份源数据，各自向另外 7 个 rank 异步 PUT，复用自己已空出的 UDMA 队列。若有 32 个 AIV1，20 MiB 对应每核每个对端 640 KiB。接收方按源 rank 存放数据。AIV0 不下发 AG 或回传远端 dP。前向远端路由索引先由 AIV1 通过 UDMA 写完，再发布带本轮标记的计数。本地 GM/UB 拷贝仍用 MTE，跨卡控制标志由 AIV1 用标量读写。
 
-- 前向每个位置独立轮转，默认每卡每处最多 7 次，范围 1–28。S3 只检查一次。每片后重新检查依赖，发送端无需等待测试片的接收确认。
-- 反向中段和尾段共享连续序号，默认每卡每个窗口最多 64 次，范围 1–64。若本核仍有未收尾的 dX，跳过本次尝试。空专家也会发布重传进度。中段的本地进度只作判断，尾段缺少有效结束估计时跳过，原有 DB_SEQUENCE 和 DW_DONE 等待保留。
-- 前后向的 SHMEM 测试区各自独立，保留原有 2 MiB 布局对齐。前向预留 4 MiB，其中 2.5 MiB 用于接收。反向保留 4 MiB。
-- 分片仍会消耗带宽，UDMA 收尾也占用时间。单轮打点无法证明对 MegaMoE 没有性能影响。
+提交前由 AIV1 确认所有卡都完成前序通信。每个发送核完成自身计算依赖后，逐对端执行 quiet。第二次屏障汇合所有发送核和全部 8 张卡，才允许进入 Combine。任一 rank 迟到都可能延长等待。调整数据量时需要同时观察计算段和整个 kernel 时长。
 
-## 查看结果
+## 在 Perfetto 里看
 
-`report.json` 中 `ranks` 的每项对应一张卡。
+打开结果目录下的 `traces/all_rank_forward_trace.json` 或 `traces/all_rank_backward_trace.json`，对齐同一卡的 AIC、AIV0 和 AIV1。每个 `group_*_AIV_1` 都应有记录。反向将下表的 `AIV_AG_` 换成 `AIV_BW_AG_`。
 
-| 字段 | 含义 |
-|---|---|
-| `forward_tile_counts` | 依次为共享 Gate/Up、GMM1、AIV0 尾段、GMM2 尾段、共享 Down 五处的发送片数 |
-| `backward_tile_counts` | 依次为中段和尾段的发送片数 |
-| `forward_sent_bytes`、`backward_sent_bytes` | 各方向片数之和乘以 16384，按实际远端写入字节统计，同一份数据发给 7 个对端算 7 次 |
-| `forward_receive_exact`、`backward_receive_exact` | 检查已发送的内容和未写入的槽位，关闭的方向跳过校验 |
-| `routing_exact` | 均衡路由下每个本地专家应收到 4096 行 |
+| 点位 | 含义 |
+| --- | --- |
+| `AIV_AG_READY_WAIT` | 等各卡结束 Dispatch 和对应的 Redispatch |
+| `AIV_AG_PUT` | 逐对端提交，查看 `peer_rank`、`offset_bytes` 和 `transfer_bytes` |
+| `AIV_AG_COMPUTE_WAIT` | 当前核等待分配到的 GMM2 或 dX 行就绪，有些核可能很短 |
+| `AIV_AG_WAIT` | 逐对端 quiet，表示走到此处后仍需等待的时间 |
+| `AIV_AG_BARRIER_WAIT` | 等所有核、所有 rank 的 AG 都完成，再开始 Combine |
 
-`passed` 只汇总本次路由和接收校验。没有可用窗口时，发送片数可以为零。原始数据在 `timer/`，两份合并时间线在 `traces/`。解析时会检查分片打点与计数是否一致。保留同批次的 `rank_*_capture.json`，以便离线解析时读取片数和前向收尾时间。
+反向另看 `AIV_BW_COMBINE_PUT`、`AIV_BW_DP_REDUCE` 和 `AIV_BW_DP_UDMA`。PUT 仅记录下发，WAIT 仅记录收尾。二者相加无法得出链路传输总时长。比较 0 和 20 MiB 时优先查看同一 rank 明细图上的 `KERNEL_TIMING`、首个 Combine 的启动位置，以及各核最后的 WAIT 和 BARRIER_WAIT。每次只有一轮，重复采集后再判断波动。
+
+## 验收与回传
+
+`report.json` 分别记录 `forward_ag_size_bytes` 和 `backward_ag_size_bytes`。对应的 `*_remote_bytes_per_rank` 为每卡远端写入量，`*_gathered_bytes_per_rank` 为每卡聚合结果大小。两个方向大小相同时保留旧的公共字段。各卡逐源检查前后向所有数据，查看 `ranks` 中的 `forward_receive_exact`、`backward_receive_exact` 和对应的 `*_mismatched_sources`。0 MiB 时接收校验为 `null`。报告的 `passed` 覆盖路由行数和 AG 数据，未对比 MegaMoE 的输出与梯度精度。
+
+导出器另行检查所有 AIV1 的下发顺序、对端、字节范围和 Combine 边界。可用以下命令只传回两份合并 trace 和报告。
+
+```bash
+bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh
+```

@@ -26,9 +26,6 @@
 #include "../common/mega_moe_gmm_common.hpp"
 #include "mega_moe_shared_bf16.hpp"
 
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
-#include "mega_moe_ag_tiles.hpp"
-#endif
 
 namespace MegaMoeImpl {
 
@@ -850,9 +847,6 @@ __aicore__ inline void WaitGmm1TileStatus(const GMMAddrInfo& gmmAddrInfo, uint32
         }
     }
     AscendTimerWaitScope wait(gmmAddrInfo.timer, AscendTimer::AIV_SWIGLU_WAIT);
-#if defined(DEEPEP_MEGAMOE_W8A8_TRAINING) && defined(DEEPEP_MEGAMOE_UDMA)
-    if (gmmAddrInfo.ag) gmmAddrInfo.ag->DuringWait<true>(1, statusAddr, roundTag);
-#endif
     WaitUntilGmFlagEquals(statusAddr, roundTag);
 }
 

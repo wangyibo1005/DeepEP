@@ -1,8 +1,8 @@
 # 单机 8 卡跑通 MegaMoE W8A8 训练打点
 
-在一台 8 卡 Ascend 950 上，脚本只跑 **一次 MegaMoE 前向和一次反向**，同时采集两份 Perfetto 时间线。输入、路由和权重在本地生成。默认开启[算子内 16 KiB 分片](README-w8a8-ep8-ag.md)，没有外部 AllGather、预热、重复测量或 msprof 对照。
+在一台 8 卡 Ascend 950 上，脚本只跑 **一次 MegaMoE 前向和一次反向**，同时采集两份 Perfetto 时间线。输入、路由和权重在本地生成。前后向各执行一次[算子内 UDMA AllGather，默认每卡 20 MiB](README-w8a8-ep8-ag.md)，没有外部 AllGather、预热、重复测量或 msprof 对照。
 
-**已有匹配的 Timer wheel** 时，在加载好 CANN 的仓库根目录运行下列命令，然后看第 5 步。
+**已安装支持分方向通信量的 Timer wheel** 时，在加载好 CANN 的仓库根目录运行下列命令，然后看第 5 步。
 
 ```bash
 unset ASCEND_LAUNCH_BLOCKING
@@ -99,9 +99,9 @@ ls -lh "$OUT"/traces/all_rank_{forward,backward}_trace.json
 | `timer/rank_*_time.bin` | 8 卡前反向共 16 份原始数据，建议保留 |
 | `report.json`、`run.log` | 运行配置、校验结果和训练脚本日志 |
 
-在 Perfetto 中搜索 `AIV_AG_PUT_S`、`AIV_AG_RETIRE`、`AIV_BW_AG_MIDDLE` 和 `AIV_BW_AG_TAIL`。脚本检查 8 卡路由行数、分片计数与接收数据，以及两份时间线的 rank 覆盖。单次采集不做独立精度对照，不能据此判断性能损失。
+在 Perfetto 中搜索 `AIV_AG_PUT`、`AIV_AG_WAIT`、`AIV_BW_AG_PUT` 和 `AIV_BW_AG_WAIT`。在各个 AIV1 上查看 `BARRIER_WAIT` 与首个 Combine 的边界。脚本检查 8 卡路由行数、逐源接收数据和打点顺序。单次采集不做独立精度对照，不能据此判断性能损失。
 
-运行下面的命令，只将前向、反向两份合并 trace 和记录各卡发送片数的 `report.json` 传到 `root@10.83.40.120:/home/wyb00939310/`。默认选择最近带有 `traces/` 的 EP8 目录，也可指定本次运行的输出目录。
+运行下面的命令，只将前向、反向两份合并 trace 和记录通信量和校验结果的 `report.json` 传到 `root@10.83.40.120:/home/wyb00939310/`。默认选择最近带有 `traces/` 的 EP8 目录，也可指定本次运行的输出目录。
 
 ```bash
 bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh
@@ -109,7 +109,7 @@ bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh
 bash experiments/megamoe/scripts/scp_w8a8_ep8_traces.sh "$OUT"
 ```
 
-目标文件以运行目录名为前缀，分别以 `_forward.json`、`_backward.json`、`_report.json` 结尾。报告的 `ranks` 数组里有每卡的 `forward_tile_counts` 和 `backward_tile_counts`。任一文件缺失或为空时，脚本会在连接前退出。若最近一次只做了离线导出，请指定原始运行目录。
+目标文件以运行目录名为前缀，分别以 `_forward.json`、`_backward.json`、`_report.json` 结尾。报告的 `ranks` 数组里有每卡的 `forward_receive_exact` 和 `backward_receive_exact`。任一文件缺失或为空时，脚本会在连接前退出。若最近一次只做了离线导出，请指定原始运行目录。
 
 ### 查看前向 V 核的工作
 
@@ -138,11 +138,11 @@ python3 experiments/megamoe/scripts/ep8_aiv_windows.py "$OUT/traces"
 
 若有多个任务同时运行，用本次打印的 `Output` 设置 `OUT`。输出为 `$OUT/traces/aiv_windows.csv`。可以加 `--min-us 2` 只看连续至少 2 µs 的片段。脚本只需 Python 标准库。详细打点会改变执行时间，普通打点版需用默认的 `--build` 重新构建。
 
-[筛选原理、同步设计与 tile 实验](README-w8a8-ep8-aiv-windows.md) 说明了如何区分可见等待和实际可发送的时间。这一步只分析已有等待，不会向 MegaMoE 插入通信。
+[历史等待窗口分析](README-w8a8-ep8-aiv-windows.md) 说明了如何区分可见等待和实际可发送的时间。这一步只分析已有等待，不会向 MegaMoE 插入通信。
 
 ## 6. 重跑和离线解析
 
-只改分片开关或上限时，可直接传入[命令行参数](README-w8a8-ep8-ag.md)。已有 16 个原始文件和对应的 `rank_*_capture.json` 时，可在有匹配解析器的 Python 环境重新导出，无需重新跑 NPU。
+首次切换到分方向参数时加 `--build` 更新 wheel。之后用 [`--forward-ag-size 10 --backward-ag-size 30`](README-w8a8-ep8-ag.md) 分别调整前后向每卡输入量，单位为 MiB。用 `--ag-size 0` 保留相同的流水和屏障，关闭两个方向的 AG 数据传输。已有 16 个原始文件和对应的 `rank_*_capture.json` 时，可在有匹配解析器的 Python 环境重新导出，无需重新跑 NPU。
 
 ```bash
 bash experiments/megamoe/scripts/run_w8a8_ep8_trace.sh --export-only "$OUT/timer"

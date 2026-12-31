@@ -2,7 +2,7 @@
 // Modified by SimpleBright_Man 2026
 
 #include "plan.hpp"
-#include "kernels/mega_moe/common/mega_moe_ag_tiles.hpp"
+#include "w8a8_ag.hpp"
 #include "plan_optimized.hpp"
 
 #include <algorithm>
@@ -275,7 +275,7 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
            int64_t max_tokens, bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts,
            uint64_t symmetric_address, int64_t symmetric_bytes, int64_t local_rank, bool route_weight_before_quant,
            bool variable_token_counts, c10::optional<torch::Tensor> workspace_hint, bool w8a8_training,
-           int64_t max_recv_tokens, bool ag_probe)
+           int64_t max_recv_tokens, int64_t ag_size)
     : ffts_(ffts)
 {
     CheckTensor(example, 2, "plan input");
@@ -293,11 +293,10 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(!w8a8_training || !is_a8w4, "Training requires W8A8");
     TORCH_CHECK(max_recv_tokens == 0 || (w8a8_training && max_recv_tokens > 0 && max_recv_tokens <= INT32_MAX),
                 "Invalid W8A8 max_recv_tokens");
-    if (ag_probe) {
-        TORCH_CHECK(w8a8_training && world == 8 && ranks_per_node == 8 && shared_experts == 1 &&
-                        symmetric_bytes >= MegaMoeImpl::kAgReserveBytes, "AG probe needs a fused EP8 W8A8 plan");
-        symmetric_bytes -= MegaMoeImpl::kAgReserveBytes;
-        ag_receive_ = symmetric_address + symmetric_bytes;
+    if (ag_size >= 0) {
+        TORCH_CHECK(ag_size <= UINT32_MAX && w8a8_training && world == 8 && ranks_per_node == 8 &&
+                        experts == 8 && shared_experts == 1 && local_rank < 0, "AG requires a fused SHMEM EP8 W8A8 plan");
+        symmetric_bytes -= static_cast<int64_t>(MegaMoeImpl::AgReserveBytes(ag_size));
     }
     fits_bf16_dispatch_ = w8a8_training && symmetric_bytes >= w8a8_training_buffer_size(world, experts, max_tokens,
                                                                                         topk, example.size(1), true);
@@ -387,7 +386,10 @@ Plan::Plan(torch::Tensor example, int64_t intermediate, int64_t topk, int64_t ex
     TORCH_CHECK(rank >= 0 && rank < world && world <= Mc2Aclnn::HCCL_MAX_RANK_SIZE, "Invalid SHMEM rank/world: ", rank,
                 "/", world);
     context.epRankId = static_cast<uint32_t>(rank);
-    ag_rank_ = context.epRankId;
+    if (ag_size >= 0) {
+        TORCH_CHECK(!tiling_.scratchWaveSlots, "Deferred Combine requires full-wave output storage");
+        InitAg(ag_, symmetric_address + symmetric_bytes, ag_size, rank, platform_.aic, false);
+    }
     context.rankSizePerServer = static_cast<uint32_t>(world);
     if (local_rank >= 0) {
         std::fill_n(context.epHcclBuffer_, world, symmetric_address);

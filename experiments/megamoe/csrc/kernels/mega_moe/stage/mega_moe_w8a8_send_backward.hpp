@@ -196,7 +196,10 @@ __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, Loc
             const uint64_t route =
                 uint64_t(maps.GetValue(row * a.mapStride + 1U)) * a.topk + maps.GetValue(row * a.mapStride + 2U);
             GlobalTensor<float> target;
-            target.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(remoteBase + peer.dp + route * 4U));
+            const uint64_t dst = a.agDp && rank != a.rank
+                                     ? a.agDp + uint64_t(start + row) * 4U
+                                     : remoteBase + peer.dp + route * 4U;
+            target.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dst));
             target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
             DataCopyPad(target, paddedFp32[row * 8U], DataCopyExtParams{1, 4, 0, 0, 0});
         }
@@ -225,9 +228,54 @@ __aicore__ inline void FusedTrain::SendDpRows(uint32_t start, uint32_t rows, Loc
         const uint32_t slot = maps.GetValue(row * a.mapStride + 2U);
         const uint64_t route = uint64_t(token) * a.topk + slot;
         GlobalTensor<uint16_t> target;
-        target.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(remoteBase + peer.dp + route * 2U));
+        const uint64_t dst = a.agDp && rank != a.rank
+                                 ? a.agDp + uint64_t(start + row) * 2U
+                                 : remoteBase + peer.dp + route * 2U;
+        target.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(dst));
         target.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
         DataCopyPad(target, padded[row * 16U], DataCopyExtParams{1, 2, 0, 0, 0});
     }
     SetFlag<HardEvent::MTE3_S>(dpEv);
 }
+
+#ifdef DEEPEP_MEGAMOE_UDMA
+// The original reduction order and output type are unchanged. Only remote
+// rows were staged by AIV0. The matching local routes are already in peer.dp.
+__aicore__ inline void FusedTrain::SendStagedDp()
+{
+    constexpr uint32_t batch = 8;
+    const uint32_t rows = Total(), width = a.topkWeightType ? 4U : 2U;
+    const uint32_t worker = VCore() / 2U, qp = BackwardUdmaQueue();
+    auto maps = DpMapSlot(0);
+    uint32_t pending = 0;
+    auto drain = [&]() __aicore__ {
+        for (uint32_t rank = 0; rank < a.world; ++rank) {
+            if (pending & (1U << rank)) aclshmemx_udma_qp_quiet(rank, qp);
+        }
+        pending = 0;
+    };
+    MegaMoeTrainTimerPassiveScope stage(timer_, MegaMoeTrainTimer::AIV_BW_DP_SEND, 0, 0, rows,
+                                        UINT32_MAX, 1, 1, 0, 0, 0x4303);
+    uint32_t outstanding = 0;
+    for (uint32_t first = worker * batch; first < rows; first += GetBlockNum() * batch) {
+        const uint32_t count = Min(batch, rows - first);
+        SyncFunc<HardEvent::S_MTE2>();
+        LoadDpMaps(first, count, maps);
+        SyncFunc<HardEvent::MTE2_S>();
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t rank = maps.GetValue(i * a.mapStride);
+            if (rank == a.rank) continue;
+            const uint64_t route = uint64_t(maps.GetValue(i * a.mapStride + 1U)) * a.topk +
+                                   maps.GetValue(i * a.mapStride + 2U);
+            auto* dst = Peer(a.rank, peer.dp + route * width);
+            MegaMoeUrma::PutSpan<false>(dst, Addr(a.agDp + uint64_t(first + i) * width), width, rank, qp);
+            pending |= 1U << rank;
+            if (++outstanding == 32U) {
+                drain();
+                outstanding = 0;
+            }
+        }
+    }
+    drain();
+}
+#endif

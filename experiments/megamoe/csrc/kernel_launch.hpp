@@ -5,7 +5,7 @@
 
 #pragma once
 #include <cstdint>
-#include "kernels/mega_moe/common/mega_moe_ag_tiles.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_ag.hpp"
 #include "kernels/mega_moe/common/mega_moe_shared_bf16_args.hpp"
 
 // Host 和 Bisheng 共享唯一入口声明；FP8 scale 非空时绕过输入量化。
@@ -24,7 +24,7 @@ extern "C" void mega_moe_w8a8_training_forward_do(uint32_t block_dim, uint32_t u
                                                   uint8_t* routes, uint8_t* gate_up, uint8_t* staging,
                                                   const uint8_t* tiling_host, uint64_t ffts_addr, uint8_t* timer,
                                                   const MegaMoeImpl::SharedBF16Args* shared,
-                                                  const MegaMoeImpl::AgTileArgs* ag);
+                                                  const MegaMoeImpl::AgArgs* ag);
 
 extern "C" void mega_moe_bf16_forward_kernel_do(uint32_t block_dim, void* stream, uint8_t* context, uint8_t* x,
                                                 uint8_t* topk_ids, uint8_t* topk_weights, uint8_t* weight1,

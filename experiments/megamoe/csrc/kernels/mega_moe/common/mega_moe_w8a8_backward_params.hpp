@@ -36,10 +36,10 @@ struct TrainParams {
     uint16_t fp32WeightGrad;
     uint16_t rowMajorRecomputeWeight;
     uint64_t dispatchQpPlan;  // Local physical-QP to logical lane map, followed by weight prefixes.
-    uint64_t agOffset, tileCounts, agProgress;
-    uint32_t agMode, agLimit;
+    MegaMoeImpl::AgArgs ag;
+    uint64_t agDp;
 };
-static_assert(sizeof(TrainParams) == 536 + sizeof(MegaMoeImpl::SharedBF16Args),
+static_assert(sizeof(TrainParams) == 512 + sizeof(MegaMoeImpl::AgArgs) + sizeof(MegaMoeImpl::SharedBF16Args),
               "Host/device training ABI size mismatch");
 
 struct PeerLayout {

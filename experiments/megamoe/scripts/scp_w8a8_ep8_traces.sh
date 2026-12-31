@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copy one run's merged forward/backward traces and tile report in a single scp call.
+# Copy one run's merged forward/backward traces and AllGather report in a single scp call.
 set -euo pipefail
 dest=root@10.83.40.120:/home/wyb00939310/
 if [[ $# -gt 1 || ${1:-} == --help || ${1:-} == -h ]]; then
@@ -36,4 +36,4 @@ stage_ep8_json traces/all_rank_forward_trace.json forward
 stage_ep8_json traces/all_rank_backward_trace.json backward
 stage_ep8_json report.json report
 scp "${files[@]}" "$dest"
-echo "Copied both traces and the tile report to $dest"
+echo "Copied both traces and the AllGather report to $dest"

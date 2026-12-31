@@ -13,7 +13,6 @@ from unittest.mock import patch
 
 def arguments():
     from experiments.megamoe.tests.training_kernel_benchmark import parse_training_args
-    from experiments.megamoe.tests.w8a8.forward_ag import parse_sites
 
     parser = argparse.ArgumentParser(description=__doc__)
     for field, default in (
@@ -51,13 +50,14 @@ def arguments():
     parser.add_argument("--save-gmm1-output", choices=("bf16", "mxfp8", "none"), default="bf16")
     parser.add_argument("--save-dispatched-x", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dispatch-bf16", action="store_true", help="Derive both MXFP8 directions directly from BF16")
-    for stage in (
+    transports = (
         "forward-dispatch",
         "forward-combine",
         "backward-redispatch",
         "backward-dispatch",
         "backward-combine",
-    ):
+    )
+    for stage in transports:
         parser.add_argument("--" + stage, choices=("mte", "udma"))
     parser.add_argument(
         "--backward-dispatch-qp-weights",
@@ -97,10 +97,11 @@ def arguments():
     parser.add_argument("--skip", choices=("precision", "performance"))
     parser.add_argument("--timer", action="store_true")
     parser.add_argument("--trace-once", action="store_true", help="Capture one fused EP8 forward and backward")
-    parser.add_argument("--forward-ag", type=parse_sites, default=0)
-    parser.add_argument("--forward-ag-limit", type=int, default=7)
-    parser.add_argument("--backward-ag", choices=("off", "middle", "tail", "both"), default="off")
-    parser.add_argument("--backward-ag-limit", type=int, default=64)
+    parser.add_argument("--ag-size", "--ag_size", type=int,
+                        help="Per-rank MiB in each EP8 AllGather (default 20, zero for schedule only)")
+    for phase in ("forward", "backward"):
+        parser.add_argument(f"--{phase}-ag-size", f"--{phase}_ag_size", type=int,
+                            help=f"Override --ag-size for {phase} only, in MiB per rank")
     parser.add_argument("--reverse-check", action="store_true", help="Bitwise-check three distinct microbatches in reverse backward order")
     parser.add_argument(
         "--microbatches",
@@ -110,14 +111,22 @@ def arguments():
     )
     parser.add_argument("--output", required=True, type=Path)
     args = parse_training_args(parser)
-    if not 1 <= args.forward_ag_limit <= 28 or not 1 <= args.backward_ag_limit <= 64:
-        parser.error("Expected forward AG limit in 1..28 and backward AG limit in 1..64")
-    if (args.forward_ag or args.backward_ag != "off") and not args.trace_once:
-        parser.error("In-kernel EP8 tile transfers require --trace-once")
+    for field in ("ag_size", "forward_ag_size", "backward_ag_size"):
+        size = getattr(args, field)
+        if size is not None and (not args.trace_once or not 0 <= size < 4096):
+            parser.error(f"--{field.replace('_', '-')} requires --trace-once and 0..4095 MiB per rank")
+    if args.trace_once:
+        if args.ag_size is None:
+            args.ag_size = 20
+        if args.forward_ag_size is None:
+            args.forward_ag_size = args.ag_size
+        if args.backward_ag_size is None:
+            args.backward_ag_size = args.ag_size
     if args.trace_once and (
         not args.timer or args.skip != "precision" or args.kernel_benchmark or args.microbatches
         or args.loops != 1 or args.warmup or args.framework_rebuild or args.save_dispatched_x
-        or args.dispatch_bf16 or args.forward_combine == "mte" or args.save_gmm1_output == "none"
+        or args.dispatch_bf16 or args.save_gmm1_output == "none"
+        or any(getattr(args, stage.replace("-", "_")) == "mte" for stage in transports)
         or args.shared_expert != "fused" or args.shared_backward != "fused" or args.shared_precision != "mxfp8"
         or args.routing_mode != "balanced" or (args.seq, args.hidden, args.topk, args.expert_per_rank) != (4096, 3584, 8, 8)
     ):
@@ -297,15 +306,15 @@ def main():
     from experiments.megamoe.tests.w8a8.block_weights import BlockWeights
 
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
-    tile_options = {}
+    ag_options = {}
     if args.trace_once:
+        from inspect import signature
         from deep_ep_experimental.megamoe import StoreGroup
 
+        if "forward_ag_size" not in signature(SymmBuffer).parameters:
+            raise RuntimeError("Rebuild the wheel with --build for independent forward/backward AG sizes")
         group = StoreGroup.from_env(timeout=args.runtime_timeout)
-        tile_options = dict(
-            forward_ag_sites=args.forward_ag, forward_ag_limit=args.forward_ag_limit,
-            backward_ag=args.backward_ag, backward_ag_limit=args.backward_ag_limit,
-        )
+        ag_options = dict(forward_ag_size=args.forward_ag_size << 20, backward_ag_size=args.backward_ag_size << 20)
     else:
         dist.init_process_group("hccl")
         group = dist.group.WORLD
@@ -397,7 +406,7 @@ def main():
             backward_dispatch=args.backward_dispatch,
             backward_combine=args.backward_combine,
             backward_dispatch_qp_weights=args.backward_dispatch_qp_weights,
-            **tile_options,
+            **ag_options,
         )
         op.x, op.topk_idx, op.topk_weights = x, ids, p
         if args.framework_rebuild:
@@ -602,7 +611,7 @@ def main():
             return result
 
         if args.trace_once:
-            from experiments.megamoe.tests.w8a8.tile_ag import trace_once
+            from experiments.megamoe.tests.w8a8.ep8_ag import trace_once
 
             trace_once(args, op, group, step)
             return

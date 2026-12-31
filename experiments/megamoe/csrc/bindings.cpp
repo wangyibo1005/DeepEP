@@ -4,7 +4,6 @@
 #include <torch/extension.h>
 #include "plan.hpp"
 #include "kernels/mega_moe/common/mega_moe_w8a8_ag.hpp"
-#include "kernels/mega_moe/common/mega_moe_ag_tiles.hpp"
 #include "shmem.h"
 #include "kernels/mega_moe/common/ascend_timer_v2.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
@@ -39,9 +38,8 @@ PYBIND11_MODULE(_C, module)
                py::arg("save_dispatched_x") = true);
     using deepep::megamoe::StreamAllocations;
     using deepep::megamoe::W8A8ForwardState;
-    module.attr("ep8_ag_version") = 1;
-    module.attr("ag_reserve_bytes") = MegaMoeImpl::kAgReserveBytes;
-    module.attr("ag_receive_bytes") = MegaMoeImpl::kAgReceiveBytes;
+    module.attr("ep8_ag_version") = 2;
+    module.def("ag_reserve_bytes", &MegaMoeImpl::AgReserveBytes);
     py::class_<StreamAllocations>(module, "_StreamAllocations")
         .def(py::init<>())
         .def("remember", [](StreamAllocations& owner, const std::vector<torch::Tensor>& tensors) {
@@ -53,21 +51,19 @@ PYBIND11_MODULE(_C, module)
         .def_readonly("scales", &W8A8ForwardState::scales)
         .def_readonly("routes", &W8A8ForwardState::routes)
         .def_readonly("gate_up", &W8A8ForwardState::gate_up)
-        .def_readonly("timer", &W8A8ForwardState::timer)
-        .def_readonly("tile_counts", &W8A8ForwardState::tile_counts)
-        .def_readonly("ag_retire_cycles", &W8A8ForwardState::ag_retire_cycles);
+        .def_readonly("timer", &W8A8ForwardState::timer);
 #if DEEPEP_MEGAMOE_BUILD_INFERENCE
     module.def("_inference_max_recv_tokens", &deepep::megamoe::InferenceMaxRecvTokens);
 #endif
     py::class_<Plan>(module, "Plan")
         .def(py::init<torch::Tensor, int64_t, int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, uint64_t,
-                      uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, bool, int64_t, bool>(),
+                      uint64_t, int64_t, int64_t, bool, bool, c10::optional<torch::Tensor>, bool, int64_t, int64_t>(),
              py::arg("example"), py::arg("intermediate"), py::arg("topk"), py::arg("experts"), py::arg("world"),
              py::arg("max_tokens"), py::arg("is_a8w4"), py::arg("shared_experts"), py::arg("ranks_per_node"),
              py::arg("ffts"), py::arg("symmetric_address"), py::arg("symmetric_bytes"), py::arg("local_rank") = -1,
              py::arg("route_weight_before_quant") = false, py::arg("variable_token_counts") = false,
              py::arg("workspace_hint") = py::none(), py::arg("w8a8_training") = false, py::arg("max_recv_tokens") = 0,
-             py::arg("ag_probe") = false)
+             py::arg("ag_size") = -1)
 #if DEEPEP_MEGAMOE_BUILD_INFERENCE
         .def("forward", &Plan::forward, py::arg("x"), py::arg("x_scales"), py::arg("topk_ids"), py::arg("topk_weights"),
              py::arg("weight1"), py::arg("weight2"), py::arg("weight_scales1"), py::arg("weight_scales2"),
@@ -80,10 +76,8 @@ PYBIND11_MODULE(_C, module)
              py::arg("w2"), py::arg("s1"), py::arg("s2"), py::arg("out"), py::arg("limit"), py::arg("save_gate_up"),
              py::arg("save_dispatched_x"), py::arg("capture_timer"), py::arg("fp32_topk"),
              py::arg("inputs") = StreamAllocations{}, py::arg("shared") = std::vector<torch::Tensor>{},
-             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default,
-             py::arg("ag_input") = py::none(), py::arg("ag_sites") = 0, py::arg("ag_limit") = 1)
-        .def("reset_ag_receive", &Plan::reset_ag_receive)
-        .def("read_ag_receive", &Plan::read_ag_receive)
+             py::arg("dispatch_bf16") = false, py::arg("udma_stages") = MegaMoeTransport::kW8A8Default)
+        .def("ag_snapshot", &Plan::ag_snapshot)
 #if DEEPEP_MEGAMOE_BUILD_INFERENCE
         .def("enable_compute_replay", &Plan::enable_compute_replay)
         .def("disable_compute_replay", &Plan::disable_compute_replay)
@@ -96,19 +90,16 @@ PYBIND11_MODULE(_C, module)
         .def_property_readonly("workspace_bytes", &Plan::workspace_bytes)
         .def_property_readonly("workspace_tensor", &Plan::workspace_tensor);
     using deepep::megamoe::W8A8BackwardPlan;
-    module.attr("backward_ag_receive_bytes") = MegaMoeTrainW8A8::Ag::kBytes;
     module.def("w8a8_backward_buffer_size", &deepep::megamoe::w8a8_backward_buffer_size, py::arg("world"),
                py::arg("experts"), py::arg("tokens"), py::arg("topk"), py::arg("hidden"), py::arg("replay") = false);
     py::class_<W8A8BackwardPlan>(module, "W8A8BackwardPlan")
         .def(py::init<uintptr_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, const torch::Tensor&,
-                      uint64_t, int64_t, const std::vector<int64_t>&, uint32_t, uint32_t>(),
+                      uint64_t, int64_t, const std::vector<int64_t>&, int64_t>(),
              py::arg("address"), py::arg("bytes"), py::arg("max_tokens"), py::arg("hidden"), py::arg("ffn"),
              py::arg("topk"), py::arg("experts"), py::arg("world"), py::arg("like"), py::arg("ffts"),
              py::arg("ranks_per_node") = 0, py::arg("dispatch_qp_weights") = std::vector<int64_t>{},
-             py::arg("ag_mode") = 0, py::arg("ag_limit") = 0)
-        .def_property_readonly("tile_counts", &W8A8BackwardPlan::tile_counts)
+             py::arg("ag_size") = -1)
         .def("ag_snapshot", &W8A8BackwardPlan::ag_snapshot)
-        .def("reset_ag_slots", &W8A8BackwardPlan::reset_ag_slots)
         .def("backward", &W8A8BackwardPlan::backward, py::arg("dy"), py::arg("packed_p"), py::arg("dispatch"),
              py::arg("scales"), py::arg("maps"), py::arg("offsets"), py::arg("compressed"), py::arg("weight_pairs"),
              py::arg("limit"), py::arg("capture_timer"), py::arg("inputs") = StreamAllocations{},

@@ -1,6 +1,6 @@
-# EP8 W8A8 的 V 核等待与小块 AllGather
+# EP8 W8A8 历史等待窗口分析
 
-目标是让 MegaMoE 的任何计算、通信和最终发布都不依赖额外的 AllGather。下文记录[离线筛选](README-w8a8-ep8-trace.md#找可用于-allgather-的-v-核等待窗口)与调度设计。单次打点默认开启[前向和反向分片](README-w8a8-ep8-ag.md)。
+当前实验使用[所有 AIV1 下发大块 UDMA AllGather](README-w8a8-ep8-ag.md)。本文保留早期小块通信实验的[离线筛选方法](README-w8a8-ep8-trace.md#找可用于-allgather-的-v-核等待窗口)。下方的调度提案仅供回看历史实验，当前内核已移除按窗口发送和按片计数的接口。
 
 ## 1. 分开筛选前后向
 

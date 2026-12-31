@@ -2,6 +2,7 @@
 // Modified by guofanfeng 2026
 
 #include "plan.hpp"
+#include "w8a8_ag.hpp"
 #include "bench_launch_barrier.hpp"
 #include "kernels/mega_moe/common/mega_moe_constants.hpp"
 #include "shared_bf16.hpp"
@@ -217,7 +218,7 @@ int64_t w8a8_backward_buffer_size(int64_t world, int64_t experts, int64_t tokens
 W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max_tokens, int64_t hidden, int64_t ffn,
                                    int64_t topk, int64_t experts, int64_t world, const torch::Tensor& like,
                                    uint64_t ffts, int64_t ranks_per_node,
-                                   const std::vector<int64_t>& dispatch_qp_weights, uint32_t ag_mode, uint32_t ag_limit)
+                                   const std::vector<int64_t>& dispatch_qp_weights, int64_t ag_size)
     : platform_(GetPlatformInfo()),
       rank_(aclshmem_my_pe()),
       world_(world),
@@ -228,8 +229,6 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
       topk_(topk),
       experts_(experts),
       window_bytes_(bytes),
-      ag_mode_(ag_mode),
-      ag_limit_(ag_limit),
       ffts_(ffts)
 {
     const int64_t required = w8a8_backward_buffer_size(world, experts, max_tokens, topk, hidden);
@@ -257,16 +256,12 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
 #endif
     }
     auto* window = reinterpret_cast<void*>(address);
-    if (ag_mode_) {
-        using namespace MegaMoeTrainW8A8;
-        TORCH_CHECK(world == Ag::kWorld && ranks_per_node == world && experts == 2 * Ag::kGroupSize &&
-                        (ag_mode_ & Ag::kGrouped) && ag_mode_ <= 7 &&
-                        ag_limit_ > 0 && ag_limit_ <= Ag::kMaxPerWindow,
-                    "Grouped replay needs local EP8, eight experts per rank and 1..64 tiles per window");
-        ag_offset_ = PeerLayout(world, max_tokens, hidden, topk, experts, 1, true).total;
-        TORCH_CHECK(ag_offset_ + Ag::kBytes <= uint64_t(bytes), "Missing independent backward AG window");
-        ag_window_ = address + ag_offset_;
-        reset_ag_slots();
+    if (ag_size >= 0) {
+        const auto offset = MegaMoeTrainW8A8::PeerLayout(world, max_tokens, hidden, topk, experts, 1, true).total;
+        TORCH_CHECK(ag_size <= UINT32_MAX && world == 8 && ranks_per_node == world && experts == 8 &&
+                        offset + MegaMoeImpl::AgReserveBytes(ag_size) <= uint64_t(bytes),
+                    "Missing independent EP8 backward AG window");
+        InitAg(ag_, address + offset, ag_size, rank_, platform_.aic, true);
     }
     const auto control = MegaMoeTrainW8A8::PeerLayout(world_, max_tokens_, hidden_, topk_, experts_, 1).xq;
     ASCEND_DEEPEP_CHECK_ACL(aclrtMemset(window, required, 0, control));
@@ -277,30 +272,9 @@ W8A8BackwardPlan::W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max
     peers_stream_ = c10_npu::getCurrentNPUStream(like.get_device()).unwrap();
 }
 
-// Diagnostic-only host calls. The benchmark quiesces all peers before reading/resetting slots.
-void W8A8BackwardPlan::reset_ag_slots() const
+torch::Tensor W8A8BackwardPlan::ag_snapshot(uint32_t source) const
 {
-    using namespace MegaMoeTrainW8A8;
-    TORCH_CHECK(ag_window_, "Backward AG is disabled");
-    // The local slot is immutable. All other slots receive real peer writes.
-    std::vector<uint8_t> data(Ag::kBytes, 0);
-    for (uint32_t slot = 0; slot < Ag::kSlots; ++slot) {
-        auto* dst = data.data() + rank_ * Ag::kStride + slot * Ag::kTileBytes;
-        for (uint32_t i = 0; i < Ag::kTileBytes; ++i)
-            dst[i] = uint8_t(1 + rank_ * Ag::kSlots + slot + i);
-    }
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(reinterpret_cast<void*>(ag_window_), Ag::kBytes, data.data(),
-                                       Ag::kBytes, ACL_MEMCPY_HOST_TO_DEVICE));
-}
-
-torch::Tensor W8A8BackwardPlan::ag_snapshot() const
-{
-    using namespace MegaMoeTrainW8A8;
-    TORCH_CHECK(ag_window_, "Backward AG is disabled");
-    auto result = torch::empty({Ag::kWorld, Ag::kSlots, Ag::kTileBytes}, torch::dtype(torch::kUInt8).device(torch::kCPU));
-    ASCEND_DEEPEP_CHECK_ACL(aclrtMemcpy(result.data_ptr(), Ag::kBytes, reinterpret_cast<void*>(ag_window_),
-                                       Ag::kBytes, ACL_MEMCPY_DEVICE_TO_HOST));
-    return result;
+    return AgSnapshot(ag_, source);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> W8A8BackwardPlan::backward(
@@ -410,15 +384,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     a.rowMajorRecomputeWeight = rowMajorRecompute;
     SharedBF16Launch local(shared, dy, limit, inputs, true, recompute_shared, platform_.aic, fp32_weight_grad);
     a.shared = local.args;
-    if (ag_mode_) {
-        TORCH_CHECK(source_replay && !recompute && !dispatch_bf16 && a.shared.f && token_pair.empty(),
-                    "Grouped replay requires fused shared backward, saved Gate/Up and native MX replay");
-        // Publish an independent per-call output, including when Timer capture is disabled.
-        tile_counts_ = torch::empty({2}, dy.options().dtype(torch::kInt32));
-        a.tileCounts = address(tile_counts_);
-        a.agOffset = ag_offset_;
-        a.agMode = ag_mode_;
-        a.agLimit = ag_limit_;
+    if (ag_.peers[0]) {
+        constexpr auto stages = MegaMoeTransport::BackwardDispatch | MegaMoeTransport::BackwardRedispatch |
+                                MegaMoeTransport::BackwardCombine;
+        TORCH_CHECK(source_replay && !recompute && !dispatch_bf16 && a.shared.f && token_pair.empty() &&
+                        (udma_stages & stages) == stages,
+                    "Deferred Combine needs fused saved Gate/Up, native X replay and UDMA");
+        a.ag = ag_;
     }
     if (has_grad_out || !shared.empty()) {
         std::array<const torch::Tensor*, 4> outputs{&dw1, &dw2};
@@ -560,11 +532,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const bool has_replay_flags = a.shared.f || (recompute && source_replay);
     const int64_t flags =
         e * (CeilDiv(r, int64_t{256}) + 11 * 2 * platform_.aic + dz_stripes) + (has_replay_flags ? 3 * platform_.aic : 0);
-    a.pipeline = scratch({(flags + int64_t(ag_mode_ != 0)) * 16}, torch::kInt32);
-    if (ag_mode_) a.agProgress = a.pipeline + flags * 64;
+    a.pipeline = scratch({flags * 16}, torch::kInt32);
+    if (ag_.peers[0]) a.agDp = scratch({r}, p_type);
     auto timer = capture_timer
                      ? AllocateW8A8Timer(dy, platform_.aic, r, f, e, k, p_type == torch::kFloat32, true, recompute,
-                                         int64_t{a.shared.m} * a.shared.f, ag_mode_ ? 2LL * ag_limit_ : 0)
+                                         int64_t{a.shared.m} * a.shared.f, ag_.peers[0] ? 17 : 0)
                      : torch::Tensor{};
     auto* timer_addr = timer.defined() ? reinterpret_cast<uint8_t*>(address(timer)) : nullptr;
     deepep::megamoe::bench::AlignLaunch(stream.stream());

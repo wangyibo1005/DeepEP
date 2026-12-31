@@ -13,6 +13,7 @@
 #include <vector>
 #include <torch/extension.h>
 #include "host_utils.hpp"
+#include "kernels/mega_moe/common/mega_moe_w8a8_ag.hpp"
 #include "mega_moe_quantized_tiling.hpp"
 #include "mega_moe_bf16_tiling.hpp"
 
@@ -38,8 +39,6 @@ struct W8A8ForwardState {
     torch::Tensor routes;
     torch::Tensor gate_up;
     torch::Tensor timer;
-    torch::Tensor tile_counts;
-    torch::Tensor ag_retire_cycles;
 };
 
 // 一个 BS 对应一个准备好的计划；Python owner 保证同流串行复用及销毁顺序。
@@ -49,7 +48,7 @@ public:
          bool is_a8w4, int64_t shared_experts, int64_t ranks_per_node, uint64_t ffts, uint64_t symmetric_address,
          int64_t symmetric_bytes, int64_t local_rank = -1, bool route_weight_before_quant = false,
          bool variable_token_counts = false, c10::optional<torch::Tensor> workspace_hint = c10::nullopt,
-         bool w8a8_training = false, int64_t max_recv_tokens = 0, bool ag_probe = false);
+         bool w8a8_training = false, int64_t max_recv_tokens = 0, int64_t ag_size = -1);
 
     std::tuple<torch::Tensor, torch::Tensor> forward(
         torch::Tensor x, c10::optional<torch::Tensor> x_scales, torch::Tensor topk_ids, torch::Tensor topk_weights,
@@ -79,10 +78,8 @@ public:
                                       double limit, const std::string& save_gate_up, bool save_dispatched_x,
                                       bool capture_timer, bool fp32_topk, const StreamAllocations& inputs,
                                       const std::vector<torch::Tensor>& shared, bool dispatch_bf16,
-                                      uint32_t udma_stages, c10::optional<torch::Tensor> ag_input = c10::nullopt,
-                                      uint32_t ag_sites = 0, uint32_t ag_limit = 1);
-    void reset_ag_receive();
-    torch::Tensor read_ag_receive() const;
+                                      uint32_t udma_stages);
+    torch::Tensor ag_snapshot(uint32_t source) const;
 
     int64_t workspace_bytes() const
     {
@@ -95,8 +92,7 @@ public:
     }
 
 private:
-    uint64_t ag_receive_ = 0;
-    uint32_t ag_rank_ = 0;
+    MegaMoeImpl::AgArgs ag_{};
     bool fits_bf16_dispatch_ = false;
     PlatformInfo platform_;
     MegaMoeTilingData tiling_;
@@ -124,11 +120,9 @@ public:
     W8A8BackwardPlan(uintptr_t address, int64_t bytes, int64_t max_tokens, int64_t hidden, int64_t ffn, int64_t topk,
                      int64_t experts, int64_t world, const torch::Tensor& like, uint64_t ffts,
                      int64_t ranks_per_node = 0, const std::vector<int64_t>& dispatch_qp_weights = {},
-                     uint32_t ag_mode = 0, uint32_t ag_limit = 0);
+                     int64_t ag_size = -1);
 
-    torch::Tensor tile_counts() const { return tile_counts_; }
-    torch::Tensor ag_snapshot() const;
-    void reset_ag_slots() const;
+    torch::Tensor ag_snapshot(uint32_t source) const;
 
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> backward(
         torch::Tensor dy, torch::Tensor packed_p, torch::Tensor dispatch, c10::optional<torch::Tensor> scales,
@@ -154,10 +148,7 @@ private:
     c10::optional<c10::Stream> peers_stream_;
     torch::Tensor peers_;
     torch::Tensor dispatch_qp_plan_;
-    torch::Tensor tile_counts_;
-    uint32_t ag_mode_, ag_limit_;
-    uintptr_t ag_window_ = 0;
-    uint64_t ag_offset_ = 0;
+    MegaMoeImpl::AgArgs ag_{};
     uint64_t ffts_;
 };
 
